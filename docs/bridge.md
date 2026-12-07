@@ -10,7 +10,8 @@ given one.
 
 It is read-only **by build**, not by configuration: the tool surface is a
 hard-coded allowlist, and the Odoo client refuses write RPC methods before any
-network call.
+network call. Gated writes are a separate process and entrypoint,
+[`odoo-mcp-write-bridge`](write-bridge.md); nothing here changes for it.
 
 ## How a session works
 

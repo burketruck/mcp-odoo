@@ -187,11 +187,63 @@ _MAX_VALUE_CHARS = 80
 _MAX_LISTED_RECORDS = 20
 _REDACTED_MARKER = "<hidden by field policy>"
 
+# Hosted write bridge confirmation posture (odoo_mcp.bridge.write_app). Off in
+# every other process. It is switched on only by calling
+# configure_write_bridge_confirmation(), never by an environment variable, so a
+# stdio connector cannot opt into it.
+_WRITE_BRIDGE_CONFIRMATION = False
+#: The write bridge lists every record of a call (its write_acl caps a call at
+#: 100), so the person approving sees the full id list, not the first 20.
+_WRITE_BRIDGE_LISTED_RECORDS = 100
+#: The write bridge shows each new value in full up to this many characters, and
+#: says how many it left out past that, so free text cannot hide in a prompt.
+_WRITE_BRIDGE_VALUE_CHARS = 2000
+#: First protocol revision that carries elicitation inside InputRequiredResult.
+#: The bridge serves stateless HTTP, where a standalone server-to-client
+#: request (the older revisions' elicitation) has no channel back.
+_INPUT_REQUIRED_PROTOCOL = "2026-07-28"
+#: Direct-call path only: how long to wait for a human before refusing.
+_WRITE_BRIDGE_ELICIT_TIMEOUT_SECONDS = 300.0
+
+
+def configure_write_bridge_confirmation() -> None:
+    """Switch this process to the hosted write bridge's confirmation posture.
+
+    Differences from the stdio posture (Burke behavior 3), and nothing else:
+
+    * a bare ``elicitation: {}`` capability counts as form mode, as the MCP
+      specification defines it (the shape claude.ai connectors declare);
+    * a client whose capabilities cannot be inspected is refused, not trusted;
+    * a client below protocol 2026-07-28 is refused, because over stateless
+      HTTP it has no channel to answer a standalone elicitation request;
+    * the prompt lists up to 100 records instead of 20, and shows each value
+      up to 2000 characters instead of 80, saying how many it left out.
+    """
+    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
+    _WRITE_BRIDGE_CONFIRMATION = True
+    _MAX_LISTED_RECORDS = _WRITE_BRIDGE_LISTED_RECORDS
+    _MAX_VALUE_CHARS = _WRITE_BRIDGE_VALUE_CHARS
+
+
+def reset_write_bridge_confirmation() -> None:
+    """Restore the stdio posture (intended for tests)."""
+    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
+    _WRITE_BRIDGE_CONFIRMATION = False
+    _MAX_LISTED_RECORDS = 20
+    _MAX_VALUE_CHARS = 80
+
+
+def write_bridge_confirmation_active() -> bool:
+    return _WRITE_BRIDGE_CONFIRMATION
+
 
 def _render_value(value: Any) -> str:
     """Render one field value for a confirmation prompt, bounded in length."""
     text = json.dumps(value, default=str)
     if len(text) > _MAX_VALUE_CHARS:
+        if _WRITE_BRIDGE_CONFIRMATION:
+            hidden = len(text) - _MAX_VALUE_CHARS
+            return f"{text[:_MAX_VALUE_CHARS]}... [{hidden} more characters not shown]"
         return text[:_MAX_VALUE_CHARS] + "..."
     return text
 
@@ -413,11 +465,23 @@ def _client_elicitation_gap(ctx: Context) -> Optional[str]:
     """
     capabilities = getattr(ctx, "client_capabilities", None)
     if capabilities is None:
+        if _WRITE_BRIDGE_CONFIRMATION:
+            return "the client declared no capabilities"
         return None
+    if _WRITE_BRIDGE_CONFIRMATION:
+        refusal = _write_bridge_protocol_gap(ctx)
+        if refusal is not None:
+            return refusal
     elicitation = getattr(capabilities, "elicitation", None)
     if elicitation is None:
         return "the client declared no elicitation capability"
     if getattr(elicitation, "form", None) is None:
+        if _WRITE_BRIDGE_CONFIRMATION and getattr(elicitation, "url", None) is None:
+            # The specification reads a bare ``elicitation: {}`` as form
+            # support (the shape before modes existed, and what claude.ai
+            # connectors send). The bridge accepts it; the human's answer is
+            # still the only thing that approves the write.
+            return None
         # Form mode is the only mode that can carry a confirmation. Anything
         # else is a client that cannot ask a human, whatever else it declares.
         # Testing for url-mode *specifically* used to let the commonest shape
@@ -431,6 +495,26 @@ def _client_elicitation_gap(ctx: Context) -> Optional[str]:
             )
         return "the client declared an elicitation capability with no form mode"
     return None
+
+
+def _write_bridge_protocol_gap(ctx: Context) -> Optional[str]:
+    """Write bridge only: refuse a client below the InputRequiredResult era."""
+    from mcp_types.version import is_version_at_least
+
+    version = getattr(ctx, "protocol_version", None)
+    try:
+        modern = isinstance(version, str) and is_version_at_least(
+            version, _INPUT_REQUIRED_PROTOCOL
+        )
+    except Exception:  # noqa: BLE001 - an unparseable version is not modern
+        modern = False
+    if modern:
+        return None
+    return (
+        f"the client negotiated MCP protocol {version or 'unknown'}; this bridge "
+        f"confirms writes only through InputRequiredResult ({_INPUT_REQUIRED_PROTOCOL} "
+        "or later)"
+    )
 
 
 def _client_identity(ctx: Context) -> Optional[str]:
@@ -480,6 +564,10 @@ def _client_elicitation_posture(ctx: Context) -> str:
             posture = "form"
         elif getattr(elicitation, "url", None) is not None:
             posture = "url-only"
+        elif _WRITE_BRIDGE_CONFIRMATION:
+            # Accepted as form mode on the write bridge; named apart from the
+            # stdio "declared-empty", which is refused as unaskable.
+            posture = "bare-as-form"
         else:
             posture = "declared-empty"
     identity = _client_identity(ctx)
@@ -553,14 +641,18 @@ async def _elicit_write_confirmation(
     if gap is not None:
         return "unsupported", gap
     try:
-        result = await ctx.elicit(
-            message=_write_elicitation_message(
-                approval, _approval_current_state(ctx, approval)
-            ),
-            schema=WriteConfirmation,
+        message = _write_elicitation_message(
+            approval, _approval_current_state(ctx, approval)
         )
+        if _WRITE_BRIDGE_CONFIRMATION:
+            import anyio
+
+            with anyio.fail_after(_WRITE_BRIDGE_ELICIT_TIMEOUT_SECONDS):
+                result = await ctx.elicit(message=message, schema=WriteConfirmation)
+        else:
+            result = await ctx.elicit(message=message, schema=WriteConfirmation)
     except Exception as exc:
-        return "unsupported", str(exc)
+        return "unsupported", str(exc) or type(exc).__name__
     data = getattr(result, "data", None)
     if (
         getattr(result, "action", None) == "accept"
