@@ -26,12 +26,14 @@ Reads go through the read bridge. Resources and prompts are removed.
 |---|---|---|
 | `ODOO_MCP_ENABLE_WRITES`, `ODOO_MCP_ELICIT_WRITES`, `ODOO_MCP_REQUIRE_WRITE_ACL` all `1` | startup | closed: the process does not start |
 | `write_acl` present, names models for the policy key, allows no `unlink` | startup | closed |
+| `write_acl` scope pinned as loaded at startup | startup; every write | closed: editing the file while the process runs can narrow the scope, never widen it |
+| Listens on loopback only; no extra redirect hosts, origins or proxies; TLS to Odoo verified | startup | closed |
 | Instance label `staging` | startup | closed |
 | Exactly one login on `ODOO_MCP_BRIDGE_ALLOWED_LOGINS` | startup; every token | closed |
 | `write_acl` scope (model, operation, fields, `max_records`, `record_domain`, guards) | `preview_write`, `validate_write`, `execute_approved_write` | closed |
 | Content check: `ir.config_parameter` `database.is_neutralized` reads true, as the signed-in user | before every `validate_write` and `execute_approved_write` | closed (unreadable, missing or false all refuse) |
-| Approval bound to the user who validated it | `execute_approved_write` | closed |
 | Per-write human confirmation (MCP elicitation) | `execute_approved_write` | closed, see below |
+| Approval bound to the user who validated it; content check again | `execute_approved_write`, after the confirmation | closed |
 | Odoo client method set: read methods, `create`, `write` | every RPC | closed: `unlink` and every other method are refused before the network |
 | Odoo's own access rights | Odoo | the boundary |
 
@@ -45,8 +47,13 @@ is restored.
 
 The server sends one form-mode elicitation per `execute_approved_write`,
 listing every record (up to 100, the largest call `write_acl` should allow)
-with its display name and `before -> after` per field. It writes only on an
-accepted form with `approve: true`.
+with its display name and `before -> after` per field. Each new value is shown
+in full up to 2000 characters; past that the prompt says how many characters
+it left out. It writes only on an accepted form with `approve: true`.
+
+The confirmation is resolved before the tool body runs, so the approval-owner
+and content checks for an execute come after the person answers: a person may
+be asked and then refused. Nothing is written in that case.
 
 | Client posture | Result |
 |---|---|
@@ -75,9 +82,11 @@ indistinguishable from the person.
 
 ## Tokens
 
-Access tokens live 30 minutes. Refresh tokens live
-`ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS` (default 8, at most 12); every refresh
-re-verifies the API key against Odoo. Tokens carry the instance claim
+Access tokens live 30 minutes. A sign-in lives
+`ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS` (default 8, at most 12) from the moment
+the person signed in: a refresh mints new tokens but never moves that end, and
+no token outlives it. Every refresh re-verifies the API key against Odoo. The
+sign-in page says the connector will change records. Tokens carry the instance claim
 `<label>-write`, so even with an identical seal key the read bridge refuses a
 write-bridge token and the reverse.
 
@@ -95,7 +104,8 @@ differences:
 | `ODOO_MCP_FIELD_POLICY_FILE` | required; must carry both `field_acl` and `write_acl` under the policy key |
 | `ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS` | optional, 1 to 12, default 8 |
 | `ODOO_MCP_BRIDGE_PORT` | default 8767 |
-| Refused at startup, even empty | `MCP_CHATTER_DIRECT`, `ODOO_MCP_ALLOW_UNKNOWN_METHODS`, `ODOO_MCP_ALLOWED_SIDE_EFFECT_METHODS`, `ODOO_MCP_ATTACHMENT_UPLOAD_ROOTS`, `ODOO_MCP_BRIDGE_LOGIN_POLICIES`, `ODOO_MCP_POLICY_FILE` |
+| `ODOO_MCP_BRIDGE_HOST` | loopback only (`127.0.0.1`, `localhost`, `::1`) |
+| Refused at startup, even empty | `MCP_CHATTER_DIRECT`, `ODOO_MCP_ALLOW_UNKNOWN_METHODS`, `ODOO_MCP_ALLOWED_SIDE_EFFECT_METHODS`, `ODOO_MCP_ATTACHMENT_UPLOAD_ROOTS`, `ODOO_MCP_BRIDGE_LOGIN_POLICIES`, `ODOO_MCP_POLICY_FILE`, `ODOO_MCP_BRIDGE_ALLOW_LOCALHOST_REDIRECTS`, `ODOO_MCP_BRIDGE_ALLOWED_REDIRECT_HOSTS`, `ODOO_MCP_BRIDGE_TRUSTED_PROXIES`, `ODOO_MCP_BRIDGE_ALLOWED_ORIGINS`, `ODOO_VERIFY_SSL` |
 
 Generate its own seal key on the host:
 
@@ -120,4 +130,9 @@ count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
   read-back after the write) stay with the operator.
 - It does not cap a call below `max_records`. Keep the per-call cap in the
   policy file.
+- It does not confirm the instance by content at startup (it has no Odoo
+  identity until someone signs in). A person's API key is sent to `ODOO_URL`
+  at sign-in, before any content check; deployment checks must pin that URL.
+- The OAuth scope name is still the read bridge's `odoo.read`; what a token
+  may do is decided by this process, not by the scope string.
 - It does not serve production. That is a later release.

@@ -18,34 +18,47 @@ the user who validated them, and tokens that live hours.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from mcp.server.auth.provider import ProviderTokenVerifier
+from mcp.server.auth.provider import ProviderTokenVerifier, TokenError
 from mcp.server.auth.settings import (
     AuthSettings,
     ClientRegistrationOptions,
     RevocationOptions,
 )
-from mcp.shared.auth import OAuthToken
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from ..audit import AUDIT_LOG_ENV
 from ..server_core import ELICIT_WRITES_ENV, WRITE_APPROVAL_TTL_SECONDS, mcp
 from ..tool_helpers import truthy_env
 from ..tools_write import configure_write_bridge_confirmation
-from ..write_acl import REQUIRE_WRITE_ACL_ENV, current_write_acl
+from ..write_acl import (
+    REQUIRE_WRITE_ACL_ENV,
+    current_write_acl,
+    report_write_acl,
+    write_acl_posture,
+)
 from ..write_policy import writes_enabled
 from .app import default_verifier, ensure_field_policy, transport_security
 from .config import LOCAL_HOSTS, BridgeConfigError
 from .netutil import TrustedProxies
 from .oauth_routes import IpThrottleMiddleware, build_oauth_routes
-from .provider import DEFAULT_SCOPE, BridgeOAuthProvider, Verifier, _new_jti
+from .provider import (
+    DEFAULT_SCOPE,
+    BridgeOAuthProvider,
+    BridgeRefreshToken,
+    Verifier,
+    _new_jti,
+    _secure,
+)
 from .runtime import AuditLog, ensure_state_dir
 from .seal import load_seal_key, seal
 from .surface import bridge_lifespan, install_seams
@@ -62,8 +75,39 @@ from .write_surface import (
 TOKEN_INSTANCE_SUFFIX = "-write"
 
 
+#: Sign-in text the read bridge's form shows, and what the write bridge shows
+#: instead. Each must be found, so a change to the shared form cannot leave the
+#: write bridge describing itself as read-only.
+SIGNIN_TEXT_REPLACEMENTS = (
+    (
+        "is asking for read-only access to Odoo as you.",
+        (
+            "is asking to <strong>change records</strong> in Odoo as you. "
+            "Every change is shown to you for approval before it is made."
+        ),
+    ),
+    (
+        "expires in one hour.",
+        (
+            "expires in 30 minutes. This sign-in ends after a fixed number of hours, "
+            "however often it is renewed."
+        ),
+    ),
+)
+
+#: The sign-in time, carried from a refresh token into the tokens it mints.
+_SIGNED_IN_AT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "write_bridge_signed_in_at", default=None
+)
+
+
 class WriteBridgeOAuthProvider(BridgeOAuthProvider):
-    """The bridge provider with short token lifetimes."""
+    """The bridge provider with short token lifetimes and a fixed sign-in life.
+
+    Access tokens last ``access_ttl``. A sign-in lasts ``refresh_ttl`` from the
+    moment the person signed in: refreshing mints new tokens but never moves
+    that end, so a session cannot be kept alive past it by use.
+    """
 
     def __init__(self, *, access_ttl: int, refresh_ttl: int, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -74,6 +118,12 @@ class WriteBridgeOAuthProvider(BridgeOAuthProvider):
         self, client_id: str, uid: int, login: str, key: str, scopes: list[str]
     ) -> OAuthToken:
         now = int(self._clock())
+        signed_in_at = _SIGNED_IN_AT.get()
+        if signed_in_at is None:
+            signed_in_at = now
+        ends = signed_in_at + self.refresh_ttl
+        if ends <= now:
+            raise TokenError("invalid_grant", "this sign-in has ended; sign in again")
         base = {
             "v": 1,
             "uid": uid,
@@ -81,24 +131,60 @@ class WriteBridgeOAuthProvider(BridgeOAuthProvider):
             "key": key,
             "instance": self.instance,
             "iat": now,
+            "sat": signed_in_at,
             "cid": client_id,
         }
+        access_exp = min(now + self.access_ttl, ends)
         access = seal(
             self._key,
-            {**base, "typ": "access", "exp": now + self.access_ttl, "jti": _new_jti()},
+            {**base, "typ": "access", "exp": access_exp, "jti": _new_jti()},
         )
         refresh = seal(
             self._key,
-            {**base, "typ": "refresh", "exp": now + self.refresh_ttl, "jti": _new_jti()},
+            {**base, "typ": "refresh", "exp": ends, "jti": _new_jti()},
         )
         self._touch_client(client_id)
         return OAuthToken(
             access_token=access,
             token_type="Bearer",
-            expires_in=self.access_ttl,
+            expires_in=access_exp - now,
             scope=" ".join(scopes),
             refresh_token=refresh,
         )
+
+    async def load_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: str
+    ) -> BridgeRefreshToken | None:
+        payload = self._unseal_typed(refresh_token, "refresh")
+        if payload is None or not isinstance(payload.get("sat"), int):
+            return None  # not minted by this provider: no sign-in time to honour
+        return await super().load_refresh_token(client, refresh_token)
+
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: BridgeRefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        payload = self._unseal_typed(refresh_token.token, "refresh")
+        if payload is None or not isinstance(payload.get("sat"), int):
+            raise TokenError("invalid_grant", "refresh token is not valid")
+        marker = _SIGNED_IN_AT.set(payload["sat"])
+        try:
+            return await super().exchange_refresh_token(client, refresh_token, scopes)
+        finally:
+            _SIGNED_IN_AT.reset(marker)
+
+    def _form(
+        self, request_id: str, pending: Any, *, login: str = "", error: str = ""
+    ) -> Response:
+        shown = super()._form(request_id, pending, login=login, error=error)
+        text = bytes(shown.body).decode("utf-8")
+        for old, new in SIGNIN_TEXT_REPLACEMENTS:
+            if old not in text:
+                raise RuntimeError("the shared sign-in form changed; update the write bridge text")
+            text = text.replace(old, new)
+        return _secure(HTMLResponse(text, status_code=shown.status_code))
 
 
 @dataclass
@@ -152,6 +238,23 @@ def ensure_write_acl(config: WriteBridgeConfig) -> list[str]:
     return sorted(rules)
 
 
+def pin_write_acl() -> None:
+    """Pin the write_acl scope this process starts with; raise if it cannot be.
+
+    The stdio server pins it in ``app_lifespan``, which the bridge replaces, so
+    the bridge pins it here. Once pinned, every write must satisfy both this
+    scope and the file as it reads at call time: editing the file while the
+    process runs can narrow what it may write, never widen it.
+    """
+    lines, fatal = report_write_acl()
+    for line in lines:
+        print(line, file=sys.stderr)
+    if fatal is not None:
+        raise BridgeConfigError(f"write_acl could not be pinned: {fatal}")
+    if not write_acl_posture().get("startup_scope_pinned"):
+        raise BridgeConfigError("write_acl startup scope is not pinned")
+
+
 def build_write_bridge(
     config: WriteBridgeConfig,
     *,
@@ -169,8 +272,9 @@ def build_write_bridge(
     if os.path.abspath(write_audit or "") != os.path.abspath(config.write_audit_log):
         raise BridgeConfigError(f"{AUDIT_LOG_ENV} in this process differs from the configuration")
     key = seal_key if seal_key is not None else load_seal_key(base.seal_key_path)
-    ensure_field_policy(base)  # also pins the startup write_acl scope
+    ensure_field_policy(base)
     models = ensure_write_acl(config)
+    pin_write_acl()
     ensure_state_dir(base.state_dir)
     if runtime is None:
         runtime = WriteBridgeRuntime(

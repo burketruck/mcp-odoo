@@ -9,7 +9,9 @@ everything they share, then adds refusals that only make sense for writes:
 * the instance must be ``staging`` (production is a later, separate decision);
 * exactly one login may sign in;
 * nothing that widens the write path may be set (direct chatter, unknown
-  methods, server-side file uploads, per-login masks);
+  methods, server-side file uploads, per-login masks, extra sign-in redirect
+  hosts or origins, proxies beyond loopback, unverified TLS to Odoo);
+* it listens on loopback only (the tunnel is the one way in);
 * the write-event audit log is required and is not the bridge audit log;
 * tokens live hours, not days.
 """
@@ -20,7 +22,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .config import BridgeConfig, BridgeConfigError, load_config
+from .config import LOCAL_HOSTS, BridgeConfig, BridgeConfigError, load_config
 
 #: All three must be set to 1. They are read by the shared write path at call
 #: time, so the bridge refuses to start rather than run with any of them off.
@@ -38,6 +40,13 @@ WRITE_FORBIDDEN_ENV = (
     "ODOO_MCP_ATTACHMENT_UPLOAD_ROOTS",
     "ODOO_MCP_BRIDGE_LOGIN_POLICIES",
     "ODOO_MCP_POLICY_FILE",
+    # Sign-in and transport: claude.ai redirects only, loopback proxies only,
+    # no extra browser origins, TLS to Odoo always verified.
+    "ODOO_MCP_BRIDGE_ALLOW_LOCALHOST_REDIRECTS",
+    "ODOO_MCP_BRIDGE_ALLOWED_REDIRECT_HOSTS",
+    "ODOO_MCP_BRIDGE_TRUSTED_PROXIES",
+    "ODOO_MCP_BRIDGE_ALLOWED_ORIGINS",
+    "ODOO_VERIFY_SSL",
 )
 WRITE_AUDIT_ENV = "ODOO_MCP_AUDIT_LOG"
 REFRESH_HOURS_ENV = "ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS"
@@ -112,6 +121,10 @@ def load_write_config(env: Mapping[str, str] | None = None) -> WriteBridgeConfig
         raise BridgeConfigError(
             f"ODOO_MCP_BRIDGE_INSTANCE is {base.instance!r}: the write bridge serves "
             f"{', '.join(WRITE_INSTANCES)} only"
+        )
+    if base.host not in LOCAL_HOSTS:
+        raise BridgeConfigError(
+            f"ODOO_MCP_BRIDGE_HOST is {base.host!r}: the write bridge listens on loopback only"
         )
     if base.allowed_logins is None:
         raise BridgeConfigError(

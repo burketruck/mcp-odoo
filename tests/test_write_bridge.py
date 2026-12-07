@@ -867,7 +867,7 @@ def test_an_accepted_confirmation_cannot_revive_an_expired_approval(world):
     assert world.app_ctx.write_approvals == {}
 
 
-def test_an_expired_owner_binding_blocks_the_wrapped_execute_before_the_prompt(world):
+def test_an_expired_owner_binding_blocks_the_wrapped_execute(world):
     approval = world.validated_approval()
     world.runtime._owners[approval["token"]] = (1, time.time() - 1)
     ctx = world.ctx()
@@ -1264,3 +1264,183 @@ def test_a_read_token_is_rejected_by_the_write_provider(provider_pair):
     token = provider_pair.read._issue("c", 1, OWNER, KEY_A, ["odoo.read"])
     assert run(provider_pair.read.load_access_token(token.access_token)) is not None
     assert run(provider_pair.write.load_access_token(token.access_token)) is None
+
+
+# --------------------------------------------------------------------------
+# Review fixes: write_acl pin, sign-in life, sign-in text, transport, prompt
+# --------------------------------------------------------------------------
+
+
+def test_build_pins_the_startup_write_acl_scope(world):
+    from odoo_mcp import write_acl
+
+    assert write_acl.write_acl_posture()["startup_scope_pinned"] is True
+
+
+def test_widening_the_policy_file_while_running_does_not_widen_the_scope(world):
+    from odoo_mcp import write_acl
+
+    policy = world.env["ODOO_MCP_FIELD_POLICY_FILE"]
+    instance = srv.resolve_default_instance_name()
+    wide = {"model": "res.users", "operation": "write", "values": {"name": "x"}, "record_ids": [2]}
+
+    def refusal():
+        return write_acl.current_write_acl().check_write(
+            instance, wide["model"], wide["operation"],
+            values=wide["values"], record_ids=wide["record_ids"],
+        )
+
+    assert refusal() is not None
+    with open(policy, encoding="utf-8") as fh:
+        data = json.load(fh)
+    for scope in data["write_acl"].values():
+        scope["res.users"] = {
+            "operations": {
+                "write": {"fields": ["name"], "max_records": 100},
+                "unlink": {"fields": [], "max_records": 100},
+            }
+        }
+    with open(policy, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    assert refusal() is not None
+    assert write_acl.current_write_acl().check_write(
+        instance, "res.users", "unlink", record_ids=[2]
+    ) is not None
+
+
+def test_build_refuses_when_the_write_acl_cannot_be_pinned(
+    tmp_path, monkeypatch, restore_global_mcp
+):
+    import odoo_mcp.bridge.write_app as write_app_module
+
+    def broken():
+        return ["[odoo-mcp] WRITE ACL ERROR: broken"], WriteAclError("broken")
+
+    monkeypatch.setattr(write_app_module, "report_write_acl", broken)
+    with pytest.raises(BridgeConfigError, match="pinned"):
+        _build_with(tmp_path, monkeypatch, restore_global_mcp, WRITE_ACL)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "10.0.0.5", "::"])
+def test_a_non_loopback_listen_address_refuses(tmp_path, host):
+    env = make_env(tmp_path, write_policy(tmp_path), ODOO_MCP_BRIDGE_HOST=host)
+    with pytest.raises(BridgeConfigError, match="loopback"):
+        load_write_config(env)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ODOO_MCP_BRIDGE_ALLOW_LOCALHOST_REDIRECTS",
+        "ODOO_MCP_BRIDGE_ALLOWED_REDIRECT_HOSTS",
+        "ODOO_MCP_BRIDGE_TRUSTED_PROXIES",
+        "ODOO_MCP_BRIDGE_ALLOWED_ORIGINS",
+        "ODOO_VERIFY_SSL",
+    ],
+)
+def test_sign_in_and_transport_widening_variables_are_forbidden(name):
+    assert name in WRITE_FORBIDDEN_ENV
+
+
+def _refresh(provider, token):
+    client = SimpleNamespace(client_id="c")
+    loaded = run(provider.load_refresh_token(client, token.refresh_token))
+    if loaded is None:
+        return None
+    return run(provider.exchange_refresh_token(client, loaded, []))
+
+
+def test_refresh_keeps_the_original_sign_in_end(provider_pair):
+    write, clock = provider_pair.write, provider_pair.clock
+    signed_in = int(clock[0])
+    first = write._issue("c", 1, OWNER, KEY_A, ["odoo.read"])
+    clock[0] += 7 * 3600
+    second = _refresh(write, first)
+    assert second is not None
+    refresh = unseal(provider_pair.seal_key, second.refresh_token)
+    assert refresh["sat"] == signed_in
+    assert refresh["exp"] == signed_in + 12 * 3600
+
+
+def test_access_token_never_outlives_the_sign_in(provider_pair):
+    write, clock = provider_pair.write, provider_pair.clock
+    signed_in = int(clock[0])
+    first = write._issue("c", 1, OWNER, KEY_A, ["odoo.read"])
+    clock[0] += 12 * 3600 - 600
+    late = _refresh(write, first)
+    assert late is not None
+    access = unseal(provider_pair.seal_key, late.access_token)
+    assert access["exp"] == signed_in + 12 * 3600
+    assert late.expires_in == 600
+
+
+def test_a_sign_in_cannot_be_renewed_past_its_end(provider_pair):
+    write, clock = provider_pair.write, provider_pair.clock
+    token = write._issue("c", 1, OWNER, KEY_A, ["odoo.read"])
+    for _ in range(5):
+        clock[0] += 3 * 3600 - 60
+        renewed = _refresh(write, token)
+        if renewed is None:
+            break
+        token = renewed
+    assert int(clock[0]) - 1_800_000_000 > 12 * 3600 - 300
+    clock[0] = 1_800_000_000 + 12 * 3600 + 1
+    assert _refresh(write, token) is None
+    assert run(write.load_access_token(token.access_token)) is None
+
+
+def test_a_refresh_token_without_a_sign_in_time_is_refused(provider_pair):
+    from odoo_mcp.bridge.seal import seal
+
+    token = provider_pair.write._issue("c", 1, OWNER, KEY_A, ["odoo.read"])
+    payload = unseal(provider_pair.seal_key, token.refresh_token)
+    payload.pop("sat")
+    forged = SimpleNamespace(refresh_token=seal(provider_pair.seal_key, payload))
+    assert _refresh(provider_pair.write, forged) is None
+
+
+def _form_text(provider):
+    pending = SimpleNamespace(
+        client_id="c",
+        params=SimpleNamespace(redirect_uri="https://claude.ai/api/callback"),
+        csrf="token",
+    )
+    return bytes(provider._form("req", pending).body).decode("utf-8")
+
+
+def test_sign_in_page_says_it_changes_records(provider_pair):
+    write_text = _form_text(provider_pair.write)
+    assert "read-only" not in write_text
+    assert "change records" in write_text
+    assert "one hour" not in write_text
+    assert "30 minutes" in write_text
+    read_text = _form_text(provider_pair.read)
+    assert "read-only access" in read_text
+
+
+def test_sign_in_page_refuses_to_render_if_the_shared_text_moved(provider_pair, monkeypatch):
+    import odoo_mcp.bridge.write_app as write_app_module
+
+    monkeypatch.setattr(
+        write_app_module,
+        "SIGNIN_TEXT_REPLACEMENTS",
+        (("text that is not on the form", "x"),),
+    )
+    with pytest.raises(RuntimeError, match="sign-in form changed"):
+        _form_text(provider_pair.write)
+
+
+def test_bridge_prompt_shows_long_values_and_counts_what_it_leaves_out():
+    tools_write.configure_write_bridge_confirmation()
+    medium = "a" * 1500
+    assert tools_write._render_value(medium) == json.dumps(medium)
+    long = "b" * 2600
+    shown = tools_write._render_value(long)
+    assert shown.startswith(json.dumps(long)[:2000])
+    assert shown.endswith(f"[{len(json.dumps(long)) - 2000} more characters not shown]")
+
+
+def test_stdio_prompt_value_cap_is_unchanged():
+    tools_write.reset_write_bridge_confirmation()
+    shown = tools_write._render_value("c" * 200)
+    assert shown == json.dumps("c" * 200)[:80] + "..."

@@ -195,6 +195,9 @@ _WRITE_BRIDGE_CONFIRMATION = False
 #: The write bridge lists every record of a call (its write_acl caps a call at
 #: 100), so the person approving sees the full id list, not the first 20.
 _WRITE_BRIDGE_LISTED_RECORDS = 100
+#: The write bridge shows each new value in full up to this many characters, and
+#: says how many it left out past that, so free text cannot hide in a prompt.
+_WRITE_BRIDGE_VALUE_CHARS = 2000
 #: First protocol revision that carries elicitation inside InputRequiredResult.
 #: The bridge serves stateless HTTP, where a standalone server-to-client
 #: request (the older revisions' elicitation) has no channel back.
@@ -213,18 +216,21 @@ def configure_write_bridge_confirmation() -> None:
     * a client whose capabilities cannot be inspected is refused, not trusted;
     * a client below protocol 2026-07-28 is refused, because over stateless
       HTTP it has no channel to answer a standalone elicitation request;
-    * the prompt lists up to 100 records instead of 20.
+    * the prompt lists up to 100 records instead of 20, and shows each value
+      up to 2000 characters instead of 80, saying how many it left out.
     """
-    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS
+    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
     _WRITE_BRIDGE_CONFIRMATION = True
     _MAX_LISTED_RECORDS = _WRITE_BRIDGE_LISTED_RECORDS
+    _MAX_VALUE_CHARS = _WRITE_BRIDGE_VALUE_CHARS
 
 
 def reset_write_bridge_confirmation() -> None:
     """Restore the stdio posture (intended for tests)."""
-    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS
+    global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
     _WRITE_BRIDGE_CONFIRMATION = False
     _MAX_LISTED_RECORDS = 20
+    _MAX_VALUE_CHARS = 80
 
 
 def write_bridge_confirmation_active() -> bool:
@@ -235,6 +241,9 @@ def _render_value(value: Any) -> str:
     """Render one field value for a confirmation prompt, bounded in length."""
     text = json.dumps(value, default=str)
     if len(text) > _MAX_VALUE_CHARS:
+        if _WRITE_BRIDGE_CONFIRMATION:
+            hidden = len(text) - _MAX_VALUE_CHARS
+            return f"{text[:_MAX_VALUE_CHARS]}... [{hidden} more characters not shown]"
         return text[:_MAX_VALUE_CHARS] + "..."
     return text
 
@@ -631,8 +640,10 @@ async def _elicit_write_confirmation(
     gap = _client_elicitation_gap(ctx)
     if gap is not None:
         return "unsupported", gap
-    message = _write_elicitation_message(approval, _approval_current_state(ctx, approval))
     try:
+        message = _write_elicitation_message(
+            approval, _approval_current_state(ctx, approval)
+        )
         if _WRITE_BRIDGE_CONFIRMATION:
             import anyio
 
