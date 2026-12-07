@@ -55,6 +55,7 @@ dev = [
 [project.scripts]
 odoo-mcp = "odoo_mcp.__main__:main"
 odoo-mcp-bridge = "odoo_mcp.bridge.cli:main"
+odoo-mcp-write-bridge = "odoo_mcp.bridge.write_cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
