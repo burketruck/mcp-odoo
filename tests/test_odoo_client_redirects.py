@@ -346,8 +346,12 @@ def test_no_context_means_the_default_https_handler(monkeypatch):
     _module()._open_json2(request, timeout=3, context=None)
     https = [h for h in seen["handlers"] if isinstance(h, urllib.request.HTTPSHandler)]
     assert len(https) == 1
-    # Verifying: the stdlib default, not the unverified context.
-    assert https[0]._context.verify_mode == ssl.CERT_REQUIRED
+    # Verifying: the stdlib default, not the unverified context. Python 3.12+
+    # builds the default context in the handler; 3.10 and 3.11 keep None there
+    # and http.client creates the same verified default per connection, exactly
+    # as urlopen(context=None) does.
+    handler_context = https[0]._context
+    assert handler_context is None or handler_context.verify_mode == ssl.CERT_REQUIRED
 
 
 def test_verify_ssl_false_still_builds_an_unverified_context(monkeypatch):
