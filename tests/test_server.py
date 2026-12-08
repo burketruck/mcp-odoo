@@ -79,10 +79,19 @@ def test_server_negotiates_modern_and_legacy_protocol_eras():
     assert modern_tools == legacy_tools
 
 
-def test_modern_and_legacy_protocols_use_write_confirmation(monkeypatch):
+def _write_confirmation_wire(monkeypatch, precheck_passes):
+    """Drive execute_approved_write over both protocols; return what was asked."""
     server = importlib.import_module("odoo_mcp.server")
     questions = []
     monkeypatch.setenv(server.ELICIT_WRITES_ENV, "1")
+    if precheck_passes:
+        # This stdio server has no live Odoo here, so no approval can validate.
+        # The pre-asking checks are tested on their own; this isolates the wire.
+        monkeypatch.setattr(
+            importlib.import_module("odoo_mcp.tools_write"),
+            "_confirmation_precheck",
+            lambda ctx, approval, confirm: None,
+        )
 
     async def decline(_context, params):
         questions.append(params.message)
@@ -112,10 +121,22 @@ def test_modern_and_legacy_protocols_use_write_confirmation(monkeypatch):
 
     assert modern_version == "2026-07-28"
     assert legacy_version == "2025-11-25"
+    return questions, modern_result, legacy_result
+
+
+def test_modern_and_legacy_protocols_use_write_confirmation(monkeypatch):
+    questions, modern_result, legacy_result = _write_confirmation_wire(monkeypatch, True)
     assert len(questions) == 2
     assert all("write on res.partner" in question for question in questions)
     assert "declined" in modern_result.content[0].text
     assert "declined" in legacy_result.content[0].text
+
+
+def test_a_failed_check_is_refused_before_any_question_on_both_protocols(monkeypatch):
+    questions, modern_result, legacy_result = _write_confirmation_wire(monkeypatch, False)
+    assert questions == []
+    assert "declined" not in modern_result.content[0].text
+    assert "declined" not in legacy_result.content[0].text
 
 
 def test_server_registers_expected_tools_and_resources_without_lifespan():

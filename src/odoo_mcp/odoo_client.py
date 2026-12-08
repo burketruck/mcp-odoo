@@ -28,6 +28,30 @@ from .diagnostics import (
 SUPPORTED_TRANSPORTS = {"xmlrpc", "json2"}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the 3xx surfaces as an ``HTTPError``.
+
+    A JSON-2 call carries a bearer key. The stdlib handler would follow a
+    301/302/303 as a GET to wherever the answer points, copying the
+    Authorization header to that host. (It already refused a POST 307/308.)
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _open_json2(
+    request: urllib.request.Request, *, timeout: float, context: ssl.SSLContext | None
+) -> Any:
+    """``urlopen`` for a JSON-2 call, with redirects refused (TLS context unchanged)."""
+    https = (
+        urllib.request.HTTPSHandler(context=context)
+        if context is not None
+        else urllib.request.HTTPSHandler()
+    )
+    return urllib.request.build_opener(_NoRedirect, https).open(request, timeout=timeout)
+
+
 def _retry_attempts() -> int:
     """Extra attempts for read-only calls that hit connection errors (0-5)."""
     raw = os.environ.get("ODOO_MCP_RETRY_ATTEMPTS", "").strip()
@@ -334,13 +358,18 @@ class OdooClient:
                 f"Making JSON-2 request to {self.hostname}/json/2/{model}/{method}",
                 file=sys.stderr,
             )
-            with urllib.request.urlopen(
-                request,
-                timeout=self.timeout,
-                context=context,
-            ) as response:
+            with _open_json2(request, timeout=self.timeout, context=context) as response:
                 response_body = response.read().decode("utf-8")
         except urllib.error.HTTPError as err:
+            if 300 <= err.code < 400:
+                # Refused, not followed. Name the status only: never the
+                # Location (attacker-chosen) and never a header.
+                raise OdooJson2Error(
+                    f"JSON-2 request {model}.{method} was answered with HTTP "
+                    f"{err.code} (a redirect); redirects are not followed and "
+                    "the request was not re-sent",
+                    status_code=err.code,
+                ) from None
             error_body = err.read().decode("utf-8", errors="replace")
             odoo_error = sanitize_odoo_error(error_body)
             message = (

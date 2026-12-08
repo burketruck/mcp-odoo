@@ -31,17 +31,24 @@ Reads go through the read bridge. Resources and prompts are removed.
 | Instance label `staging` | startup | closed |
 | Exactly one login on `ODOO_MCP_BRIDGE_ALLOWED_LOGINS` | startup; every token | closed |
 | `write_acl` scope (model, operation, fields, `max_records`, `record_domain`, guards) | `preview_write`, `validate_write`, `execute_approved_write` | closed |
-| Content check: `ir.config_parameter` `database.is_neutralized` reads true, as the signed-in user | before every `validate_write` and `execute_approved_write` | closed (unreadable, missing or false all refuse) |
+| Content check: `ir.config_parameter` `database.is_neutralized` reads true, as the signed-in user | sign-in (before any token), every refresh (before new tokens), and before every `validate_write` and `execute_approved_write` | closed (unreadable, missing, duplicated or false all refuse; the sign-in page and token error carry fixed text, never the key or the raw error) |
 | Per-write human confirmation (MCP elicitation) | `execute_approved_write` | closed, see below |
 | Approval bound to the user who validated it; content check again | `execute_approved_write`, after the confirmation | closed |
 | Odoo client method set: read methods, `create`, `write` | every RPC | closed: `unlink` and every other method are refused before the network |
 | Odoo's own access rights | Odoo | the boundary |
 
-The instance is confirmed **by content** at write time, not only by URL at
-startup: the bridge has no Odoo identity of its own, so there is nothing to
-read with until a person signs in. Production databases are never neutralized;
-a staging rebuild that comes back without the flag is refused until the flag
-is restored.
+The instance is confirmed **by content**, not only by URL at startup: the
+bridge has no Odoo identity of its own, so there is nothing to read with until
+a person presents a key. At sign-in, once the key verifies, the bridge reads the
+flag as that person and issues no authorization code unless it reads true. Each
+refresh reads it again before new tokens are minted (the refresh token is not
+used up by a refusal). Every write checks it once more. Production databases are
+never neutralized; a staging rebuild that comes back without the flag is refused
+until the flag is restored.
+
+Error text that reaches the client or either audit log is the exception type
+plus a bounded (300 characters), scrubbed message: the caller's API key and
+tokens, `Authorization`/`bearer` values and long token-like runs are removed.
 
 ## The confirmation gate
 
@@ -51,9 +58,28 @@ with its display name and `before -> after` per field. Each new value is shown
 in full up to 2000 characters; past that the prompt says how many characters
 it left out. It writes only on an accepted form with `approve: true`.
 
-The confirmation is resolved before the tool body runs, so the approval-owner
-and content checks for an execute come after the person answers: a person may
-be asked and then refused. Nothing is written in that case.
+The SDK resolves the confirmation before the tool body runs, so the checks
+that need no person run first, inside that resolution, and nobody is asked
+unless all of them pass: the approval token against its payload, the stored
+validation record and its payload, `confirm`, writes enabled, `write_acl` and
+its guards as the file reads now, that the approval was validated by the
+signed-in user, and that the database still reads as neutralized. A failed
+check returns the same refusal text the tool gives after an answer, with no
+question and no write; a check that cannot run refuses. Every one of these
+checks runs again after the answer (defence in depth), and the rate limit still
+counts the call once, in the wrapper.
+
+An approval is single use. The first answer of any kind (accepted, declined,
+cancelled, timed out) drops the validation record and the bridge's owner
+binding; a second execute needs a fresh `validate_write` and is refused
+("has not been validated") without a card. An accepted answer drops them after
+the write, whether it landed or failed.
+
+Known gap (review of 2026-12-08): an answer that a later no-human check then
+refuses (the rate limit in the wrapper, a failed staging read in the second
+round, or a malformed answer the SDK rejects) is neither spent nor audited, so
+the next execute asks again. It never lets a write through without a fresh
+answer.
 
 | Client posture | Result |
 |---|---|
@@ -62,8 +88,11 @@ be asked and then refused. Nothing is written in that case.
 | URL-only elicitation | refused, audited `blocked` |
 | no elicitation capability, or no capabilities at all | refused, `blocked` |
 | protocol older than 2026-07-28 | refused, `blocked`: over stateless HTTP an older client has no channel to answer a standalone elicitation request |
-| decline or cancel | refused, `declined` |
+| decline | refused, `declined` |
+| cancel | refused, `cancelled` |
+| no answer within 5 minutes (direct calls only) | refused, `timed_out` |
 | an elicitation error | refused, `blocked` |
+| a check failed before the question | refused, `blocked`, detail `refused before asking: ...`; no card |
 | an answer after the approval expired (10 minutes) | refused: the approval is gone |
 
 At 2026-07-28 the confirmation travels inside `InputRequiredResult`; the SDK
@@ -78,7 +107,12 @@ capability is refused there, and an uninspectable client is left to
 
 The server can record what a client claimed it could show; it cannot prove a
 human saw it. A client that renders the form and answers for the person is
-indistinguishable from the person.
+indistinguishable from the person. The `elapsed_ms` in a confirmation row is
+observability only and proves nothing about a person being present: a hook or
+an agent can answer, and can wait. Over the 2026-07-28 protocol the server
+cannot time the round trip (the SDK owns the sealed request state and offers no
+server-side field in it), so those rows say `elapsed_ms=n/a`; direct calls
+measure it with a monotonic clock.
 
 ## Tokens
 
@@ -120,7 +154,12 @@ call with uid, login, tool, model, value field names (never values), record
 count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
 `rate_limited`, `unauthenticated`, `exception:<Type>`). The write-event log
 (`ODOO_MCP_AUDIT_LOG`) records each preview, validate, confirmation
-(`blocked` versus `declined`, with the client's declared posture) and execute.
+and execute. Every confirmation request that the tool body sees writes one `elicit` row (see the known gap above),
+accepts included, with outcome `accepted`, `declined`, `cancelled`, `blocked`
+or `timed_out`, plus the client's name, version and declared posture and
+`elapsed_ms`. All detail text goes through the same sanitizer as error text.
+Rows, tool answers and refusals name the instance `staging`; the approval's own
+`instance` field is part of its token and stays as issued.
 
 ## What it does not do
 
@@ -132,7 +171,9 @@ count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
   policy file.
 - It does not confirm the instance by content at startup (it has no Odoo
   identity until someone signs in). A person's API key is sent to `ODOO_URL`
-  at sign-in, before any content check; deployment checks must pin that URL.
+  at sign-in, to verify it and to read the neutralized flag, before any token
+  is issued; deployment checks must pin that URL. JSON-2 calls refuse
+  redirects, so a misconfigured URL fails instead of forwarding the key.
 - The OAuth scope name is still the read bridge's `odoo.read`; what a token
   may do is decided by this process, not by the scope string.
 - It does not serve production. That is a later release.

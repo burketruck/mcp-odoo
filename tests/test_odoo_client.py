@@ -4,6 +4,23 @@ from io import BytesIO
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _json2_open_follows_the_urlopen_patch(monkeypatch, odoo_client_module):
+    """These tests fake ``urllib.request.urlopen``; JSON-2 opens through its own seam.
+
+    ``_open_json2`` (real: no redirects) is pointed at whatever ``urlopen`` is
+    patched to, so the fakes below keep working. Redirect refusal itself is
+    tested against real sockets in test_odoo_client_redirects.py.
+    """
+
+    def via_urlopen(request, *, timeout, context):
+        return odoo_client_module.urllib.request.urlopen(
+            request, timeout=timeout, context=context
+        )
+
+    monkeypatch.setattr(odoo_client_module, "_open_json2", via_urlopen)
+
+
 class FakeCommonProxy:
     def __init__(self, calls):
         self.calls = calls

@@ -25,6 +25,34 @@ logger = logging.getLogger(__name__)
 AUDIT_LOG_ENV = "ODOO_MCP_AUDIT_LOG"
 _write_lock = threading.Lock()
 
+#: Name shown in place of ``default`` in audit rows (write bridge: ``staging``).
+_INSTANCE_LABEL: str | None = None
+_DEFAULT_NAME = "default"
+
+
+def set_instance_label(label: str | None) -> None:
+    """Show ``label`` in place of ``default`` in audit rows and tool answers."""
+    global _INSTANCE_LABEL
+    _INSTANCE_LABEL = label or None
+
+
+def display_instance(name: str | None) -> str:
+    """The instance name to show a person. Display only: never feed it back
+    into a canonical payload, a token or a policy lookup."""
+    shown = name or _DEFAULT_NAME
+    if _INSTANCE_LABEL and shown == _DEFAULT_NAME:
+        return _INSTANCE_LABEL
+    return shown
+
+
+def display_text(text: str) -> str:
+    """Relabel the default instance where an error text names it."""
+    if _INSTANCE_LABEL and text:
+        return text.replace(
+            f"instance '{_DEFAULT_NAME}'", f"instance '{_INSTANCE_LABEL}'"
+        )
+    return text
+
 
 def audit_log_path() -> str | None:
     """Return the configured audit log path, or None when disabled."""
@@ -66,9 +94,9 @@ def record_write_event(
         "model": model,
         "operation": operation,
         "record_ids": list(record_ids or []),
-        "instance": instance or "default",
+        "instance": display_instance(instance),
         "token_sha256": _token_digest(token),
-        "detail": detail,
+        "detail": display_text(detail) if isinstance(detail, str) else detail,
     }
     try:
         line = json.dumps(entry, sort_keys=True, default=str)

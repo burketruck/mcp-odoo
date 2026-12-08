@@ -1,6 +1,7 @@
 import json
 
 from odoo_mcp import audit
+from tests.test_batch_write import FakeCtx
 
 
 def test_record_write_event_disabled_without_env(monkeypatch):
@@ -125,14 +126,41 @@ class _ElicitResult:
             self.data = type("Data", (), {"approve": approve})()
 
 
-class _ElicitCtx:
-    """Minimal ctx exposing only async elicit; gates fail before ctx use otherwise."""
+class _Odoo:
+    """Just enough client for validate_write; records every Odoo call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_model_fields(self, model):
+        return {"name": {"type": "char", "readonly": False}}
+
+    def read_records(self, model, ids, fields=None):
+        return [{"id": i, "display_name": f"r{i}", "name": "old"} for i in ids]
+
+    def execute_method(self, model, method, *args, **kwargs):
+        self.calls.append((model, method))
+        return True
+
+
+class _ElicitCtx(FakeCtx):
+    """A ctx with a real lifespan (so approvals validate) and an async elicit."""
 
     def __init__(self, action="accept", approve=True, raise_exc=None):
+        self.odoo = _Odoo()
+        super().__init__(self.odoo)
         self._action = action
         self._approve = approve
         self._raise = raise_exc
         self.elicited_messages = []
+
+    def valid_approval(self, server):
+        """A validated, stored approval: the checks that need no human pass."""
+        report = server.validate_write(
+            self, "res.partner", "write", values={"name": "Ada"}, record_ids=[7]
+        )
+        assert report["success"] is True, report
+        return report["approval"]
 
     async def elicit(self, message, schema):
         if self._raise is not None:
@@ -173,26 +201,18 @@ def test_elicitation_decline_blocks_write_and_audits(monkeypatch, tmp_path):
     monkeypatch.setenv(server.ELICIT_WRITES_ENV, "1")
     monkeypatch.setenv(audit.AUDIT_LOG_ENV, str(log_path))
 
+    monkeypatch.setenv("ODOO_MCP_ENABLE_WRITES", "1")
     ctx = _ElicitCtx(action="decline", approve=None)
-    result = _run(
-        server.execute_approved_write_tool(
-            ctx,
-            {
-                "model": "res.partner",
-                "operation": "write",
-                "record_ids": [7],
-                "values": {"name": "Ada"},
-                "token": "whatever",
-            },
-            confirm=True,
-        )
-    )
+    approval = ctx.valid_approval(server)
+    log_path.write_text("")  # keep only the confirmation row
+    result = _run(server.execute_approved_write_tool(ctx, approval, confirm=True))
 
     assert result["success"] is False
     assert "declined" in result["error"]
-    entry = json.loads(log_path.read_text().strip())
+    entry = json.loads(log_path.read_text().strip().splitlines()[-1])
     assert entry["event"] == "elicit"
     assert entry["outcome"] == "declined"
+    assert ctx.odoo.calls == []
     # The human saw a readable diff summary.
     assert "write on res.partner" in ctx.elicited_messages[0]
     assert "Ada" in ctx.elicited_messages[0]
@@ -204,16 +224,22 @@ def test_elicitation_accept_proceeds_to_gates(monkeypatch):
     server = importlib.import_module("odoo_mcp.server")
     monkeypatch.setenv(server.ELICIT_WRITES_ENV, "1")
 
+    monkeypatch.setenv("ODOO_MCP_ENABLE_WRITES", "1")
     ctx = _ElicitCtx(action="accept", approve=True)
+    approval = ctx.valid_approval(server)
+    # Tamper after validation: the pre-check refuses, nobody is asked.
     result = _run(
-        server.execute_approved_write_tool(
-            ctx, {"model": "res.partner", "operation": "write", "token": "bogus"}
-        )
+        server.execute_approved_write_tool(ctx, {**approval, "token": "bogus"})
     )
-    # Human approved, then the normal token gate still rejects the bad token.
     assert result["success"] is False
     assert "token" in result["error"]
+    assert ctx.elicited_messages == []
+
+    # A valid approval is asked exactly once, then proceeds to the write.
+    result = _run(server.execute_approved_write_tool(ctx, approval, confirm=True))
+    assert result["success"] is True
     assert len(ctx.elicited_messages) == 1
+    assert ctx.odoo.calls == [("res.partner", "write")]
 
 
 def test_elicitation_unsupported_client_is_refused_not_fallen_back(monkeypatch):
@@ -228,12 +254,11 @@ def test_elicitation_unsupported_client_is_refused_not_fallen_back(monkeypatch):
     server = importlib.import_module("odoo_mcp.server")
     monkeypatch.setenv(server.ELICIT_WRITES_ENV, "1")
 
+    monkeypatch.setenv("ODOO_MCP_ENABLE_WRITES", "1")
     ctx = _ElicitCtx(raise_exc=RuntimeError("client has no elicitation capability"))
-    result = _run(
-        server.execute_approved_write_tool(
-            ctx, {"model": "res.partner", "operation": "write", "token": "bogus"}
-        )
-    )
+    approval = ctx.valid_approval(server)
+    result = _run(server.execute_approved_write_tool(ctx, approval, confirm=True))
+    assert ctx.odoo.calls == []
     assert result["success"] is False
     # Refused for the stated reason, and never reached the token gate.
     assert server.ELICIT_WRITES_ENV in result["error"]
