@@ -824,7 +824,7 @@ def test_a_cancel_writes_nothing(world):
     approval = world.validated_approval()
     result = execute(world, approval, world.ctx(answer=SimpleNamespace(action="cancel", data=None)))
     event = _assert_blocked(world, result, in_error="declined")
-    assert event["outcome"] == "declined"
+    assert event["outcome"] == "cancelled"
     assert "cancel" in event["detail"]
 
 
@@ -849,7 +849,7 @@ def test_an_elicit_that_never_returns_times_out_and_blocks(world, monkeypatch):
     result = execute(world, approval, world.ctx(hook=hang))
     assert time.monotonic() - started < 5
     event = _assert_blocked(world, result, in_error="no human could be asked")
-    assert event["outcome"] == "blocked"
+    assert event["outcome"] == "timed_out"
 
 
 def test_the_production_timeout_constant_is_five_minutes():

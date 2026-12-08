@@ -58,9 +58,22 @@ with its display name and `before -> after` per field. Each new value is shown
 in full up to 2000 characters; past that the prompt says how many characters
 it left out. It writes only on an accepted form with `approve: true`.
 
-The confirmation is resolved before the tool body runs, so the approval-owner
-and content checks for an execute come after the person answers: a person may
-be asked and then refused. Nothing is written in that case.
+The SDK resolves the confirmation before the tool body runs, so the checks
+that need no person run first, inside that resolution, and nobody is asked
+unless all of them pass: the approval token against its payload, the stored
+validation record and its payload, `confirm`, writes enabled, `write_acl` and
+its guards as the file reads now, that the approval was validated by the
+signed-in user, and that the database still reads as neutralized. A failed
+check returns the same refusal text the tool gives after an answer, with no
+question and no write; a check that cannot run refuses. Every one of these
+checks runs again after the answer (defence in depth), and the rate limit still
+counts the call once, in the wrapper.
+
+An approval is single use. The first answer of any kind (accepted, declined,
+cancelled, timed out) drops the validation record and the bridge's owner
+binding; a second execute needs a fresh `validate_write` and is refused
+("has not been validated") without a card. An accepted answer drops them after
+the write, whether it landed or failed.
 
 | Client posture | Result |
 |---|---|
@@ -69,8 +82,11 @@ be asked and then refused. Nothing is written in that case.
 | URL-only elicitation | refused, audited `blocked` |
 | no elicitation capability, or no capabilities at all | refused, `blocked` |
 | protocol older than 2026-07-28 | refused, `blocked`: over stateless HTTP an older client has no channel to answer a standalone elicitation request |
-| decline or cancel | refused, `declined` |
+| decline | refused, `declined` |
+| cancel | refused, `cancelled` |
+| no answer within 5 minutes (direct calls only) | refused, `timed_out` |
 | an elicitation error | refused, `blocked` |
+| a check failed before the question | refused, `blocked`, detail `refused before asking: ...`; no card |
 | an answer after the approval expired (10 minutes) | refused: the approval is gone |
 
 At 2026-07-28 the confirmation travels inside `InputRequiredResult`; the SDK
@@ -85,7 +101,12 @@ capability is refused there, and an uninspectable client is left to
 
 The server can record what a client claimed it could show; it cannot prove a
 human saw it. A client that renders the form and answers for the person is
-indistinguishable from the person.
+indistinguishable from the person. The `elapsed_ms` in a confirmation row is
+observability only and proves nothing about a person being present: a hook or
+an agent can answer, and can wait. Over the 2026-07-28 protocol the server
+cannot time the round trip (the SDK owns the sealed request state and offers no
+server-side field in it), so those rows say `elapsed_ms=n/a`; direct calls
+measure it with a monotonic clock.
 
 ## Tokens
 
@@ -127,7 +148,12 @@ call with uid, login, tool, model, value field names (never values), record
 count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
 `rate_limited`, `unauthenticated`, `exception:<Type>`). The write-event log
 (`ODOO_MCP_AUDIT_LOG`) records each preview, validate, confirmation
-(`blocked` versus `declined`, with the client's declared posture) and execute.
+and execute. Every confirmation request writes exactly one `elicit` row,
+accepts included, with outcome `accepted`, `declined`, `cancelled`, `blocked`
+or `timed_out`, plus the client's name, version and declared posture and
+`elapsed_ms`. All detail text goes through the same sanitizer as error text.
+Rows, tool answers and refusals name the instance `staging`; the approval's own
+`instance` field is part of its token and stays as issued.
 
 ## What it does not do
 

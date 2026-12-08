@@ -20,11 +20,13 @@ import inspect
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from ..audit import display_instance, display_text
 from ..odoo_client import OdooClient
 from ..server_core import mcp
 from ..tools_write import request_secrets, safe_error_text
@@ -153,6 +155,11 @@ class WriteBridgeRuntime(BridgeRuntime):
             while len(self._owners) > self.max_bound_approvals:
                 self._owners.popitem(last=False)
 
+    def release_approval(self, token: str) -> None:
+        """Forget who validated ``token``: it is spent."""
+        with self._owners_lock:
+            self._owners.pop(token, None)
+
     def approval_owner(self, token: str) -> int | None:
         with self._owners_lock:
             hit = self._owners.get(token)
@@ -235,12 +242,12 @@ def _before(name: str, runtime: WriteBridgeRuntime, kwargs: dict[str, Any]) -> t
         )
     if name == "execute_approved_write":
         token = str(_approval_of(kwargs).get("token") or "")
-        if not token or runtime.approval_owner(token) != user.uid:
-            return "refused:owner", _error(
-                name,
-                "this approval was not validated by the signed-in user on this bridge "
-                "(or it expired); call validate_write first",
-            )
+        owner = runtime.approval_owner(token) if token else None
+        if token and owner is None:
+            # Never validated, expired, or spent by an answered card.
+            return "refused:owner", _error(name, _NOT_VALIDATED_TEXT)
+        if not token or owner != user.uid:
+            return "refused:owner", _error(name, _NOT_SIGNED_IN_VALIDATOR_TEXT)
     if name in CONTENT_CHECKED_TOOLS:
         refusal = staging_content_refusal(runtime.client_for(user))
         if refusal is not None:
@@ -248,10 +255,76 @@ def _before(name: str, runtime: WriteBridgeRuntime, kwargs: dict[str, Any]) -> t
     return "ok", None
 
 
+_NOT_VALIDATED_TEXT = (
+    "approval token has not been validated in this server session "
+    "or has expired; call validate_write first"
+)
+_NOT_SIGNED_IN_VALIDATOR_TEXT = (
+    "this approval was not validated by the signed-in user on this bridge "
+    "(or it expired); call validate_write first"
+)
+
+
+def _relabel(result: Any) -> None:
+    """Show the instance as the bridge names it, in a tool answer.
+
+    Display only. The approval object is left alone: its ``instance`` is part of
+    the canonical payload the token covers, so the client must get it back
+    unchanged.
+    """
+    if not isinstance(result, dict):
+        return
+    if "instance" in result and isinstance(result["instance"], str):
+        result["instance"] = display_instance(result["instance"])
+    if isinstance(result.get("error"), str):
+        result["error"] = display_text(result["error"])
+
+
+def confirmation_hooks(
+    runtime: WriteBridgeRuntime,
+) -> tuple[
+    Callable[[Any, dict[str, Any]], str | None],
+    Callable[[], tuple[str, ...]],
+    Callable[[str], None],
+]:
+    """The bridge's own checks, for the pre-asking pass of a confirmation.
+
+    The SDK resolves the confirmation question before it calls the wrapped tool,
+    so ``_before`` has not run when a person would be asked. These hooks repeat
+    its checks that need no person (the approval belongs to the signed-in user;
+    the database reads as staging) so a refusal comes before the question. The
+    rate limit is left out: it counts calls, and ``_before`` counts this one.
+    ``_before`` still runs afterwards; this is a second check, not a move.
+    Returns ``(check, secrets, release)``; ``release`` drops the owner binding
+    of a spent approval.
+    """
+
+    def check(_ctx: Any, approval: dict[str, Any]) -> str | None:
+        user = current_user()
+        token = str(approval.get("token") or "")
+        if token and runtime.approval_owner(token) is None:
+            # Never validated, expired, or already spent by an answered card:
+            # the same text the shared gate gives, with no Odoo read needed.
+            return _NOT_VALIDATED_TEXT
+        if not token or runtime.approval_owner(token) != user.uid:
+            return _NOT_SIGNED_IN_VALIDATOR_TEXT
+        return staging_content_refusal(runtime.client_for(user))
+
+    def secrets() -> tuple[str, ...]:
+        try:
+            user = current_user()
+        except BridgeIdentityError:
+            return ()
+        return (user.odoo_key, user.token)
+
+    return check, secrets, runtime.release_approval
+
+
 def _after(name: str, runtime: WriteBridgeRuntime, result: Any) -> str:
     """Bind a stored approval to its validator; classify the outcome."""
     if not isinstance(result, dict):
         return "ok"
+    _relabel(result)
     if name == "validate_write":
         status = result.get("approval_status")
         approval = result.get("approval")
@@ -380,6 +453,7 @@ __all__ = [
     "WriteBridgeRuntime",
     "apply_write_surface",
     "build_user_write_client",
+    "confirmation_hooks",
     "restrict_write_surface",
     "staging_content_refusal",
     "wrap_write_tool",

@@ -12,10 +12,11 @@ import json
 import os
 import re
 import stat
+import time
 import urllib.parse
 import xmlrpc.client
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
@@ -29,7 +30,7 @@ from .agent_tools import (
     validate_write_report,
     verify_write_approval,
 )
-from .audit import record_write_event
+from .audit import display_instance, record_write_event, set_instance_label
 from .diagnostics import DESTRUCTIVE_METHODS, classify_method_safety
 from .field_policy import comodel_resolver, get_field_policy
 from .tool_helpers import (
@@ -288,7 +289,23 @@ _INPUT_REQUIRED_PROTOCOL = "2026-07-28"
 _WRITE_BRIDGE_ELICIT_TIMEOUT_SECONDS = 300.0
 
 
-def configure_write_bridge_confirmation() -> None:
+#: Write bridge only: extra checks the bridge makes before it lets a person be
+#: asked (the approval belongs to the signed-in user, the database reads as
+#: staging). ``check(ctx, approval)`` returns a refusal text or None.
+#: ``secrets()`` names the caller's key and token for error scrubbing.
+_BRIDGE_PRECHECK: Callable[[Any, dict[str, Any]], str | None] | None = None
+_BRIDGE_SECRETS: Callable[[], tuple[str, ...]] | None = None
+#: Write bridge only: ``release(token)`` drops the bridge's own record of who
+#: validated an approval, when the approval is spent.
+_BRIDGE_RELEASE: Callable[[str], None] | None = None
+
+
+def configure_write_bridge_confirmation(
+    precheck: Callable[[Any, dict[str, Any]], str | None] | None = None,
+    secrets: Callable[[], tuple[str, ...]] | None = None,
+    release: Callable[[str], None] | None = None,
+    instance_label: str | None = None,
+) -> None:
     """Switch this process to the hosted write bridge's confirmation posture.
 
     Differences from the stdio posture (Burke behavior 3), and nothing else:
@@ -299,9 +316,18 @@ def configure_write_bridge_confirmation() -> None:
     * a client below protocol 2026-07-28 is refused, because over stateless
       HTTP it has no channel to answer a standalone elicitation request;
     * the prompt lists up to 100 records instead of 20, and shows each value
-      up to 2000 characters instead of 80, saying how many it left out.
+      up to 2000 characters instead of 80, saying how many it left out;
+    * ``precheck`` (if given) runs with the shared pre-asking checks, so the
+      bridge's own conditions are met before a person is asked;
+    * ``release`` (if given) is told the token of a spent approval;
+    * ``instance_label`` names the instance in answers and audit rows in place
+      of ``default``. Display only: the approval's own ``instance`` field is
+      part of its canonical payload and is never relabelled.
     """
     global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
+    global _BRIDGE_PRECHECK, _BRIDGE_SECRETS, _BRIDGE_RELEASE
+    _BRIDGE_PRECHECK, _BRIDGE_SECRETS, _BRIDGE_RELEASE = precheck, secrets, release
+    set_instance_label(instance_label)
     _WRITE_BRIDGE_CONFIRMATION = True
     _MAX_LISTED_RECORDS = _WRITE_BRIDGE_LISTED_RECORDS
     _MAX_VALUE_CHARS = _WRITE_BRIDGE_VALUE_CHARS
@@ -310,6 +336,9 @@ def configure_write_bridge_confirmation() -> None:
 def reset_write_bridge_confirmation() -> None:
     """Restore the stdio posture (intended for tests)."""
     global _WRITE_BRIDGE_CONFIRMATION, _MAX_LISTED_RECORDS, _MAX_VALUE_CHARS
+    global _BRIDGE_PRECHECK, _BRIDGE_SECRETS, _BRIDGE_RELEASE
+    _BRIDGE_PRECHECK = _BRIDGE_SECRETS = _BRIDGE_RELEASE = None
+    set_instance_label(None)
     _WRITE_BRIDGE_CONFIRMATION = False
     _MAX_LISTED_RECORDS = 20
     _MAX_VALUE_CHARS = 80
@@ -487,7 +516,7 @@ def _write_elicitation_message(
 
     lines = [
         f"Odoo write pending approval: {operation} on {model}",
-        f"Instance: {instance}",
+        f"Instance: {display_instance(instance)}",
     ]
     state: Dict[str, Any] = (
         current_state
@@ -656,12 +685,48 @@ def _client_elicitation_posture(ctx: Context) -> str:
     return f"{posture}; client={identity}" if identity else posture
 
 
-def _elicit_audit_detail(ctx: Context, detail: Optional[str]) -> str:
-    """Pair an elicitation outcome with the client posture that produced it."""
+def _elicit_audit_detail(
+    ctx: Context, detail: str | None, elapsed_ms: int | str | None = None
+) -> str:
+    """Pair an elicitation outcome with the client posture that produced it.
+
+    ``elapsed_ms`` is the time from issuing the request to receiving its answer
+    on the direct path, ``"n/a"`` where the server cannot measure it, and None
+    where no request was issued. OBSERVABILITY ONLY: it proves nothing about a
+    person being present. A hook or an agent can answer, and can wait.
+    """
     posture = _client_elicitation_posture(ctx)
+    text = f"client_elicitation={posture}"
     if detail:
-        return f"{safe_error_text(detail)}; client_elicitation={posture}"
-    return f"client_elicitation={posture}"
+        text = f"{safe_error_text(detail)}; {text}"
+    if elapsed_ms is not None:
+        text = f"{text}; elapsed_ms={elapsed_ms}"
+    return text
+
+
+def _audit_elicit(
+    ctx: Context,
+    approval: dict[str, Any],
+    outcome: str,
+    detail: str | None = None,
+    elapsed_ms: int | str | None = None,
+) -> None:
+    """One ``elicit`` write-event row per confirmation request, whatever came back.
+
+    ``outcome`` is accepted, declined, cancelled, blocked or timed_out. This is
+    a record of what the client answered and how long it took, not evidence of
+    a person: a client can answer for the human, and a hook can answer after
+    any delay. Never read a row here as proof someone looked.
+    """
+    record_write_event(
+        "elicit",
+        outcome=outcome,
+        model=str(approval.get("model") or "") or None,
+        operation=str(approval.get("operation") or "") or None,
+        instance=str(approval.get("instance") or "") or None,
+        token=str(approval.get("token") or "") or None,
+        detail=_elicit_audit_detail(ctx, detail, elapsed_ms),
+    )
 
 
 def _approval_current_state(
@@ -678,9 +743,80 @@ def _approval_current_state(
     return state if isinstance(state, dict) else None
 
 
+class _PrecheckRefusal:
+    """A pre-asking check failed: the report to return, and nobody was asked."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        self.report = report
+
+
+def _consume_approval(ctx: Any, approval: dict[str, Any]) -> None:
+    """Spend an approval: drop its validation record and the bridge's binding.
+
+    Called as soon as a confirmation has been answered, whatever the answer. A
+    failure to drop is not an error here: the record then simply keeps its own
+    expiry, which is the behaviour before single use.
+    """
+    token = str(approval.get("token") or "")
+    if not token:
+        return
+    with suppress(Exception):
+        _app_context(ctx).write_approvals.pop(token, None)
+    if _BRIDGE_RELEASE is not None:
+        with suppress(Exception):
+            _BRIDGE_RELEASE(token)
+
+
+def _held_secrets() -> tuple[str, ...]:
+    try:
+        return _BRIDGE_SECRETS() if _BRIDGE_SECRETS is not None else ()
+    except Exception:  # noqa: BLE001 - no identity: nothing to scrub, nothing to leak
+        return ()
+
+
+def _confirmation_precheck(
+    ctx: Context, approval: dict[str, Any], confirm: bool
+) -> dict[str, Any] | None:
+    """Every check that does not need a human, run before a human is asked.
+
+    Returns the refusal the tool should return, or None when all pass. It runs
+    the gated body's own checks in dry-run mode (token, stored validation,
+    payload match, ``confirm``, writes enabled, write_acl and guards), so the
+    error text is the one the body gives, plus the bridge's checks (approval
+    owner, database reads as staging). A pre-check that errors refuses.
+    These checks stay in place after the answer too; this is defence in depth.
+    """
+    with request_secrets(*_held_secrets()):
+        try:
+            if _BRIDGE_PRECHECK is not None:
+                text = _BRIDGE_PRECHECK(ctx, approval)
+                if text is not None:
+                    return {
+                        "success": False,
+                        "tool": "execute_approved_write",
+                        "error": safe_error_text(text),
+                    }
+            report = _execute_approved_write_gated(ctx, approval, confirm, dry_run=True)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return {
+                "success": False,
+                "tool": "execute_approved_write",
+                "error": safe_error_text(exc),
+            }
+    if report.get("success") is True and report.get("dry_run") is True:
+        return None
+    if report.get("success") is False:
+        return report
+    return {
+        "success": False,
+        "tool": "execute_approved_write",
+        "error": "the write could not be checked before confirmation; refusing",
+    }
+
+
 def _resolve_write_confirmation(
-    approval: Dict[str, Any], ctx: Context
-) -> WriteConfirmation | Elicit[WriteConfirmation]:
+    approval: dict[str, Any], ctx: Context, confirm: bool = False
+) -> WriteConfirmation | Elicit[WriteConfirmation] | _PrecheckRefusal:
     """Use MRTR on modern clients and preserve token fallback elsewhere.
 
     Burke behavior 3: when the confirmation gate is ON and the client cannot
@@ -689,11 +825,23 @@ def _resolve_write_confirmation(
     "confirm every write" into "write freely" — the operator had asked for a
     gate and got none, with no signal. ``execute_approved_write_tool`` names
     that case separately so the refusal does not read as a human decision.
+
+    The SDK runs this before the tool body, so it is also where the checks that
+    need no human run: a tampered, unvalidated, expired or out-of-policy
+    approval gets a refusal here and no ``Elicit`` is ever returned. Each round
+    re-runs it, so the checks hold again when the answer arrives.
     """
     if not truthy_env(ELICIT_WRITES_ENV):
         return WriteConfirmation(approve=True)
     if _client_elicitation_gap(ctx) is not None:
         return WriteConfirmation(approve=False)
+    refusal = _confirmation_precheck(ctx, approval, confirm)
+    if refusal is not None:
+        with request_secrets(*_held_secrets()):
+            _audit_elicit(
+                ctx, approval, "blocked", f"refused before asking: {refusal.get('error')}"
+            )
+        return _PrecheckRefusal(refusal)
     return Elicit(
         _write_elicitation_message(approval, _approval_current_state(ctx, approval)),
         WriteConfirmation,
@@ -704,24 +852,37 @@ def _resolve_write_confirmation(
 _DIRECT_CALL_REVIEW = object()
 
 
-async def _elicit_write_confirmation(
-    ctx: Context, approval: Dict[str, Any]
-) -> tuple[str, Optional[str]]:
-    """Ask the human via MCP elicitation when ODOO_MCP_ELICIT_WRITES=1.
+class _Elicited:
+    """What one direct-path confirmation produced, for the audit row."""
 
-    Returns (decision, detail): "skipped" (gate off), "approved",
-    "declined", or "unsupported" (the client could not be asked at all).
+    def __init__(
+        self,
+        decision: str,
+        detail: str | None,
+        outcome: str,
+        elapsed_ms: int | None = None,
+    ) -> None:
+        self.decision, self.detail = decision, detail
+        self.outcome, self.elapsed_ms = outcome, elapsed_ms
 
-    Burke behavior 3: "unsupported" is a refusal, not a fallback. Upstream let
-    it fall through to the token flow — but every gate in that flow is one the
-    calling agent satisfies by itself, so an unaskable client meant the write
-    executed with no human anywhere in it.
+
+async def _ask_human(ctx: Context, approval: dict[str, Any]) -> _Elicited:
+    """Ask via MCP elicitation and time the answer on a monotonic clock.
+
+    The elapsed time is observability only. It proves nothing about a person
+    being present: a client, hook or agent can answer instantly or after any
+    delay.
     """
     if not truthy_env(ELICIT_WRITES_ENV):
-        return "skipped", None
+        return _Elicited("skipped", None, "skipped")
     gap = _client_elicitation_gap(ctx)
     if gap is not None:
-        return "unsupported", gap
+        return _Elicited("unsupported", gap, "blocked")
+    started = time.monotonic()
+
+    def elapsed() -> int:
+        return int((time.monotonic() - started) * 1000)
+
     try:
         message = _write_elicitation_message(
             approval, _approval_current_state(ctx, approval)
@@ -734,15 +895,31 @@ async def _elicit_write_confirmation(
         else:
             result = await ctx.elicit(message=message, schema=WriteConfirmation)
     except Exception as exc:
-        return "unsupported", safe_error_text(exc)
+        outcome = "timed_out" if isinstance(exc, TimeoutError) else "blocked"
+        return _Elicited("unsupported", safe_error_text(exc), outcome, elapsed())
     data = getattr(result, "data", None)
-    if (
-        getattr(result, "action", None) == "accept"
-        and data is not None
-        and data.approve
-    ):
-        return "approved", None
-    return "declined", str(getattr(result, "action", "declined"))
+    action = getattr(result, "action", None)
+    if action == "accept" and data is not None and data.approve:
+        return _Elicited("approved", None, "accepted", elapsed())
+    outcome = "cancelled" if action == "cancel" else "declined"
+    return _Elicited("declined", str(action or "declined"), outcome, elapsed())
+
+
+async def _elicit_write_confirmation(
+    ctx: Context, approval: dict[str, Any]
+) -> tuple[str, str | None]:
+    """Ask the human via MCP elicitation when ODOO_MCP_ELICIT_WRITES=1.
+
+    Returns (decision, detail): "skipped" (gate off), "approved",
+    "declined", or "unsupported" (the client could not be asked at all).
+
+    Burke behavior 3: "unsupported" is a refusal, not a fallback. Upstream let
+    it fall through to the token flow — but every gate in that flow is one the
+    calling agent satisfies by itself, so an unaskable client meant the write
+    executed with no human anywhere in it.
+    """
+    asked = await _ask_human(ctx, approval)
+    return asked.decision, asked.detail
 
 
 @mcp.tool(
@@ -984,19 +1161,59 @@ async def execute_approved_write_tool(
         ElicitationResult[WriteConfirmation], Resolve(_resolve_write_confirmation)
     ] = _DIRECT_CALL_REVIEW,  # type: ignore[assignment]
 ) -> Dict[str, Any]:
-    """Tool entry point: era-portable human confirmation, then the sync gates."""
+    """Tool entry point: era-portable human confirmation, then the sync gates.
+
+    Nobody is asked until the checks that need no human have passed: on a
+    modern client the resolver ran them before returning its question; on the
+    direct path they run here. Every confirmation request is audited once, as
+    an ``elicit`` row (accepted, declined, cancelled, blocked or timed_out).
+    """
+    elapsed_ms: int | str | None = None
     if review is _DIRECT_CALL_REVIEW:
         # Direct Python callers bypass MCP dependency resolution.
-        decision, detail = await _elicit_write_confirmation(ctx, approval)
+        if truthy_env(ELICIT_WRITES_ENV) and _client_elicitation_gap(ctx) is None:
+            refusal = _confirmation_precheck(ctx, approval, confirm)
+            if refusal is not None:
+                with request_secrets(*_held_secrets()):
+                    _audit_elicit(
+                        ctx,
+                        approval,
+                        "blocked",
+                        f"refused before asking: {refusal.get('error')}",
+                    )
+                return refusal
+        asked = await _ask_human(ctx, approval)
+        decision, detail, outcome, elapsed_ms = (
+            asked.decision,
+            asked.detail,
+            asked.outcome,
+            asked.elapsed_ms,
+        )
     else:
         data = getattr(review, "data", None)
-        approved = (
-            getattr(review, "action", None) == "accept"
-            and data is not None
-            and data.approve
-        )
-        decision = "approved" if approved else "declined"
-        detail = str(getattr(review, "action", "declined"))
+        if isinstance(data, _PrecheckRefusal):
+            return data.report  # refused, and audited, by the resolver
+        action = getattr(review, "action", None)
+        approved = action == "accept" and data is not None and data.approve
+        if not truthy_env(ELICIT_WRITES_ENV):
+            decision, detail, outcome = "skipped", None, "skipped"  # nobody asked
+        else:
+            decision = "approved" if approved else "declined"
+            detail = str(action or "declined")
+            outcome = (
+                "accepted"
+                if approved
+                else "cancelled"
+                if action == "cancel"
+                else "declined"
+            )
+        # The server cannot time an MRTR round trip: the SDK owns the request
+        # state under Resolve and offers no server-side field in it.
+        elapsed_ms = "n/a" if decision != "skipped" else None
+    if decision not in ("skipped", "approved"):
+        # Single use: once a confirmation has been answered any way but yes, the
+        # approval is spent. Asking again needs a fresh validate_write.
+        _consume_approval(ctx, approval)
     blocked_reason = None
     if decision == "unsupported":
         blocked_reason = detail or "the client could not present a confirmation prompt"
@@ -1004,16 +1221,10 @@ async def execute_approved_write_tool(
         # The MRTR resolver refuses the same way a human does; only the client
         # capability distinguishes "nobody was asked" from "someone said no".
         blocked_reason = _client_elicitation_gap(ctx)
+        if blocked_reason is not None:
+            outcome, elapsed_ms = "blocked", None
     if blocked_reason is not None:
-        record_write_event(
-            "elicit",
-            outcome="blocked",
-            model=str(approval.get("model") or "") or None,
-            operation=str(approval.get("operation") or "") or None,
-            instance=str(approval.get("instance") or "") or None,
-            token=str(approval.get("token") or "") or None,
-            detail=_elicit_audit_detail(ctx, blocked_reason),
-        )
+        _audit_elicit(ctx, approval, outcome, blocked_reason, elapsed_ms)
         return {
             "success": False,
             "tool": "execute_approved_write",
@@ -1026,20 +1237,19 @@ async def execute_approved_write_tool(
             ),
         }
     if decision == "declined":
-        record_write_event(
-            "elicit",
-            outcome="declined",
-            model=str(approval.get("model") or "") or None,
-            operation=str(approval.get("operation") or "") or None,
-            instance=str(approval.get("instance") or "") or None,
-            token=str(approval.get("token") or "") or None,
-            detail=_elicit_audit_detail(ctx, detail),
-        )
+        _audit_elicit(ctx, approval, outcome, detail, elapsed_ms)
         return {
             "success": False,
             "tool": "execute_approved_write",
             "error": "write declined by the human reviewer via elicitation",
         }
+    if decision == "approved":
+        _audit_elicit(ctx, approval, outcome, None, elapsed_ms)
+        try:
+            return execute_approved_write(ctx, approval, confirm)
+        finally:
+            # Spent whether the write landed or failed: one answer, one use.
+            _consume_approval(ctx, approval)
     return execute_approved_write(ctx, approval, confirm)
 
 
@@ -1072,8 +1282,14 @@ def _execute_approved_write_gated(
     ctx: Context,
     approval: Dict[str, Any],
     confirm: bool,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
-    """Run every write gate and the final execution; audit-free inner body."""
+    """Run every write gate and the final execution; audit-free inner body.
+
+    ``dry_run`` runs every check and stops just before the write: it returns
+    ``{"success": True, "dry_run": True}`` instead of calling Odoo's create or
+    write. It is how the checks run before a person is asked.
+    """
     try:
         is_valid, _ = verify_write_approval(approval)
         if not is_valid:
@@ -1171,6 +1387,9 @@ def _execute_approved_write_gated(
         if refusal is not None:
             return {"success": False, "tool": "execute_approved_write", "error": refusal}
 
+        if dry_run:
+            return {"success": True, "dry_run": True}
+
         result = odoo.execute_method(model, operation, *args, **kwargs)
         app_context.write_approvals.pop(str(approval.get("token", "")), None)
         return {
@@ -1179,7 +1398,9 @@ def _execute_approved_write_gated(
             "model": model,
             "operation": operation,
             "result": result,
-            "instance": approval_instance or _srv().resolve_default_instance_name(),
+            "instance": display_instance(
+                approval_instance or _srv().resolve_default_instance_name()
+            ),
         }
     except Exception as e:
         return {

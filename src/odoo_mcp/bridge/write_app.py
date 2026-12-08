@@ -68,6 +68,7 @@ from .write_surface import (
     WriteBridgeRuntime,
     apply_write_surface,
     build_user_write_client,
+    confirmation_hooks,
     staging_content_refusal,
 )
 
@@ -360,7 +361,13 @@ def build_write_bridge(
         )
     runtime.audit.check_writable()
     AuditLog(config.write_audit_log, instance=base.instance).check_writable()
-    configure_write_bridge_confirmation()
+    precheck, secrets, release = confirmation_hooks(runtime)
+    configure_write_bridge_confirmation(
+        precheck=precheck,
+        secrets=secrets,
+        release=release,
+        instance_label=config.base.instance,
+    )
     trusted = TrustedProxies(base.trusted_proxies)
     print(
         f"odoo-mcp-write-bridge: sign-in allowlist on: {len(base.allowed_logins or ())} login(s)",
