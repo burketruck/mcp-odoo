@@ -48,6 +48,7 @@ from ..write_acl import (
 )
 from ..write_policy import writes_enabled
 from .app import default_verifier, ensure_field_policy, transport_security
+from .client import BridgeAuthError
 from .config import LOCAL_HOSTS, BridgeConfigError
 from .netutil import TrustedProxies
 from .oauth_routes import IpThrottleMiddleware, build_oauth_routes
@@ -67,6 +68,7 @@ from .write_surface import (
     WriteBridgeRuntime,
     apply_write_surface,
     build_user_write_client,
+    staging_content_refusal,
 )
 
 #: Suffix on the token's instance claim. A write-bridge token names
@@ -94,6 +96,55 @@ SIGNIN_TEXT_REPLACEMENTS = (
         ),
     ),
 )
+
+#: Fixed refusal text for a database that does not read as staging. Never built
+#: from the key, the database's answer or an exception.
+STAGING_REFUSAL_TEXT = (
+    "The Odoo database does not read as staging, so the write bridge refuses "
+    "to sign you in."
+)
+REFRESH_REFUSAL_TEXT = (
+    "the Odoo database does not read as staging; the write bridge issues no "
+    "new tokens"
+)
+
+
+class StagingRefused(BridgeAuthError):
+    """The sign-in or refresh was refused because the database is not confirmed staging."""
+
+
+#: A per-request list the verifier appends to when it refuses on content, so the
+#: sign-in page and the token error can say why. The verifier runs in a worker
+#: thread that shares the list object through the copied context.
+_STAGING_REFUSALS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "write_bridge_staging_refusals", default=None
+)
+
+
+def staging_verifier(inner: Verifier, runtime: WriteBridgeRuntime) -> Verifier:
+    """Wrap a login/key verifier with the same content check validate and execute make.
+
+    After the key verifies, read ``database.is_neutralized`` as that user through
+    the runtime's own client factory. Fails closed: a missing, false or
+    duplicated value, an unreadable one and any error all refuse. No token is
+    issued, at sign-in or at a refresh.
+    """
+
+    def verify(login: str, key: str) -> int:
+        uid = inner(login, key)
+        try:
+            refusal = staging_content_refusal(runtime.client_factory(login, key))
+        except Exception:  # noqa: BLE001 - fail closed; never carry the message
+            refusal = "the instance could not be confirmed as staging"
+        if refusal is not None:
+            seen = _STAGING_REFUSALS.get()
+            if seen is not None:
+                seen.append("staging")
+            raise StagingRefused("database does not read as staging")
+        return uid
+
+    return verify
+
 
 #: The sign-in time, carried from a refresh token into the tokens it mints.
 _SIGNED_IN_AT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
@@ -170,14 +221,31 @@ class WriteBridgeOAuthProvider(BridgeOAuthProvider):
         if payload is None or not isinstance(payload.get("sat"), int):
             raise TokenError("invalid_grant", "refresh token is not valid")
         marker = _SIGNED_IN_AT.set(payload["sat"])
+        refusals: list[str] = []
+        refusal_marker = _STAGING_REFUSALS.set(refusals)
         try:
             return await super().exchange_refresh_token(client, refresh_token, scopes)
+        except TokenError:
+            if refusals:
+                raise TokenError("invalid_grant", REFRESH_REFUSAL_TEXT) from None
+            raise
         finally:
+            _STAGING_REFUSALS.reset(refusal_marker)
             _SIGNED_IN_AT.reset(marker)
+
+    async def signin_post(self, request: Request) -> Response:
+        refusals: list[str] = []
+        marker = _STAGING_REFUSALS.set(refusals)
+        try:
+            return await super().signin_post(request)
+        finally:
+            _STAGING_REFUSALS.reset(marker)
 
     def _form(
         self, request_id: str, pending: Any, *, login: str = "", error: str = ""
     ) -> Response:
+        if error and _STAGING_REFUSALS.get():
+            error = STAGING_REFUSAL_TEXT
         shown = super()._form(request_id, pending, login=login, error=error)
         text = bytes(shown.body).decode("utf-8")
         for old, new in SIGNIN_TEXT_REPLACEMENTS:
@@ -314,7 +382,7 @@ def build_write_bridge(
         instance=f"{base.instance}{TOKEN_INSTANCE_SUFFIX}",
         public_url=base.public_url,
         state_dir=base.state_dir,
-        verifier=verifier or default_verifier(base),
+        verifier=staging_verifier(verifier or default_verifier(base), runtime),
         allowed_redirect_hosts=base.allowed_redirect_hosts,
         allow_localhost_redirects=base.allow_localhost_redirects,
         client_ip_header=base.client_ip_header,

@@ -6,11 +6,16 @@ chatter_post, execute_method + WriteConfirmation + elicitation logic.
 """
 
 import base64
+import contextvars
 import hashlib
 import json
 import os
+import re
 import stat
+import urllib.parse
 import xmlrpc.client
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
@@ -58,6 +63,83 @@ _FROM_PATH_SUFFIX = "_from_path"
 # Odoo serializes XML-RPC responses with allow_none=False, so a method that
 # returns None executes (and commits) server-side, then faults with this text.
 _NONE_MARSHAL_FAULT_MARKER = "cannot marshal None unless allow_none is enabled"
+
+# --------------------------------------------------------------------------
+# Error text that may leave this process
+# --------------------------------------------------------------------------
+# Exception text can carry what the caller authenticated with (an HTTP client
+# that echoes a header, a proxy that repeats a request line). Every exception
+# message on the write path goes through ``safe_error_text`` before it reaches
+# the client or an audit line: the exception type plus a bounded, scrubbed
+# message. ``request_secrets`` names the values in hand for the current call
+# (the caller's API key and bearer token); the patterns catch what is not.
+
+REDACTED = "[redacted]"
+ERROR_TEXT_LIMIT = 300
+_MIN_SECRET_LENGTH = 4
+_REQUEST_SECRETS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "odoo_mcp_request_secrets", default=()
+)
+_AUTHORIZATION = re.compile(
+    r"""authorization['"]?\s*[:=]\s*['"]?(?:(?:bearer|basic|token)\s+)?(?!\[redacted\])[^\s,;'"}\])]+""",
+    re.IGNORECASE,
+)
+_BEARER = re.compile(r"""\bbearer\s+(?!\[redacted\])[^\s,;'"}\])]+""", re.IGNORECASE)
+_LONG_RUN = re.compile(r"[A-Za-z0-9_-]{32,}")
+
+
+@contextmanager
+def request_secrets(*values: str | None) -> Iterator[None]:
+    """Name the secrets in hand for this call so error text never repeats them."""
+    held = tuple(v for v in values if isinstance(v, str) and len(v) >= _MIN_SECRET_LENGTH)
+    marker = _REQUEST_SECRETS.set(_REQUEST_SECRETS.get() + held)
+    try:
+        yield
+    finally:
+        _REQUEST_SECRETS.reset(marker)
+
+
+def _scrub_long_run(match: "re.Match[str]") -> str:
+    run = match.group(0)
+    # Identifiers are not secrets: a snake_case field name or an UPPER_CASE
+    # variable name is one case with underscores. A token or digest has a digit,
+    # or mixes upper and lower case.
+    mixed = any(c.isupper() for c in run) and any(c.islower() for c in run)
+    if mixed or any(c.isdigit() for c in run):
+        return REDACTED
+    return run
+
+
+def scrub_secrets(text: str) -> str:
+    """Remove held secrets, Authorization/bearer values and long token-like runs."""
+    for secret in _REQUEST_SECRETS.get():
+        for form in {
+            secret,
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+            json.dumps(secret)[1:-1],
+        }:
+            if form:
+                text = text.replace(form, REDACTED)
+    text = _AUTHORIZATION.sub(f"authorization: {REDACTED}", text)
+    text = _BEARER.sub(f"bearer {REDACTED}", text)
+    return _LONG_RUN.sub(_scrub_long_run, text)
+
+
+def safe_error_text(value: object, *, limit: int = ERROR_TEXT_LIMIT) -> str:
+    """The exception type plus a bounded, scrubbed message (or scrubbed text)."""
+    if isinstance(value, BaseException):
+        try:
+            message = str(value)
+        except Exception:  # noqa: BLE001 - a broken __str__ must not leak or raise
+            message = ""
+        text = f"{type(value).__name__}: {message}" if message else type(value).__name__
+    else:
+        text = str(value)
+    text = scrub_secrets(text)
+    if len(text) > limit:
+        text = text[: max(0, limit - 1)] + "…"
+    return text
 
 
 def _assert_handle_is_the_checked_entry(handle_stat: os.stat_result, path: Path) -> None:
@@ -578,7 +660,7 @@ def _elicit_audit_detail(ctx: Context, detail: Optional[str]) -> str:
     """Pair an elicitation outcome with the client posture that produced it."""
     posture = _client_elicitation_posture(ctx)
     if detail:
-        return f"{detail}; client_elicitation={posture}"
+        return f"{safe_error_text(detail)}; client_elicitation={posture}"
     return f"client_elicitation={posture}"
 
 
@@ -652,7 +734,7 @@ async def _elicit_write_confirmation(
         else:
             result = await ctx.elicit(message=message, schema=WriteConfirmation)
     except Exception as exc:
-        return "unsupported", str(exc) or type(exc).__name__
+        return "unsupported", safe_error_text(exc)
     data = getattr(result, "data", None)
     if (
         getattr(result, "action", None) == "accept"
@@ -724,7 +806,7 @@ def preview_write(
         )
         return report
     except Exception as e:
-        return {"success": False, "tool": "preview_write", "error": str(e)}
+        return {"success": False, "tool": "preview_write", "error": safe_error_text(e)}
 
 
 @mcp.tool(
@@ -806,7 +888,7 @@ def validate_write(
                 return {
                     "success": False,
                     "tool": "validate_write",
-                    "error": fields_metadata["error"],
+                    "error": safe_error_text(fields_metadata["error"]),
                     "metadata_used": {"fields_get": False, "source": metadata_source},
                 }
             if not fields_metadata:
@@ -885,7 +967,7 @@ def validate_write(
         )
         return report
     except Exception as e:
-        return {"success": False, "tool": "validate_write", "error": str(e)}
+        return {"success": False, "tool": "validate_write", "error": safe_error_text(e)}
 
 
 @mcp.tool(
@@ -981,7 +1063,7 @@ def execute_approved_write(
         record_ids=safe_record_ids,
         instance=str(approval.get("instance") or "") or None,
         token=str(approval.get("token") or "") or None,
-        detail=report.get("error"),
+        detail=safe_error_text(report["error"]) if report.get("error") else None,
     )
     return report
 
@@ -1100,7 +1182,11 @@ def _execute_approved_write_gated(
             "instance": approval_instance or _srv().resolve_default_instance_name(),
         }
     except Exception as e:
-        return {"success": False, "tool": "execute_approved_write", "error": str(e)}
+        return {
+            "success": False,
+            "tool": "execute_approved_write",
+            "error": safe_error_text(e),
+        }
 
 
 def _build_chatter_payload(

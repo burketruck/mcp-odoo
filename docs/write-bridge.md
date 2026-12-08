@@ -31,17 +31,24 @@ Reads go through the read bridge. Resources and prompts are removed.
 | Instance label `staging` | startup | closed |
 | Exactly one login on `ODOO_MCP_BRIDGE_ALLOWED_LOGINS` | startup; every token | closed |
 | `write_acl` scope (model, operation, fields, `max_records`, `record_domain`, guards) | `preview_write`, `validate_write`, `execute_approved_write` | closed |
-| Content check: `ir.config_parameter` `database.is_neutralized` reads true, as the signed-in user | before every `validate_write` and `execute_approved_write` | closed (unreadable, missing or false all refuse) |
+| Content check: `ir.config_parameter` `database.is_neutralized` reads true, as the signed-in user | sign-in (before any token), every refresh (before new tokens), and before every `validate_write` and `execute_approved_write` | closed (unreadable, missing, duplicated or false all refuse; the sign-in page and token error carry fixed text, never the key or the raw error) |
 | Per-write human confirmation (MCP elicitation) | `execute_approved_write` | closed, see below |
 | Approval bound to the user who validated it; content check again | `execute_approved_write`, after the confirmation | closed |
 | Odoo client method set: read methods, `create`, `write` | every RPC | closed: `unlink` and every other method are refused before the network |
 | Odoo's own access rights | Odoo | the boundary |
 
-The instance is confirmed **by content** at write time, not only by URL at
-startup: the bridge has no Odoo identity of its own, so there is nothing to
-read with until a person signs in. Production databases are never neutralized;
-a staging rebuild that comes back without the flag is refused until the flag
-is restored.
+The instance is confirmed **by content**, not only by URL at startup: the
+bridge has no Odoo identity of its own, so there is nothing to read with until
+a person presents a key. At sign-in, once the key verifies, the bridge reads the
+flag as that person and issues no authorization code unless it reads true. Each
+refresh reads it again before new tokens are minted (the refresh token is not
+used up by a refusal). Every write checks it once more. Production databases are
+never neutralized; a staging rebuild that comes back without the flag is refused
+until the flag is restored.
+
+Error text that reaches the client or either audit log is the exception type
+plus a bounded (300 characters), scrubbed message: the caller's API key and
+tokens, `Authorization`/`bearer` values and long token-like runs are removed.
 
 ## The confirmation gate
 
@@ -132,7 +139,9 @@ count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
   policy file.
 - It does not confirm the instance by content at startup (it has no Odoo
   identity until someone signs in). A person's API key is sent to `ODOO_URL`
-  at sign-in, before any content check; deployment checks must pin that URL.
+  at sign-in, to verify it and to read the neutralized flag, before any token
+  is issued; deployment checks must pin that URL. JSON-2 calls refuse
+  redirects, so a misconfigured URL fails instead of forwarding the key.
 - The OAuth scope name is still the read bridge's `odoo.read`; what a token
   may do is decided by this process, not by the scope string.
 - It does not serve production. That is a later release.

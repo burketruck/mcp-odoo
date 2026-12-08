@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import urllib.parse
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -40,12 +41,20 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from starlette.testclient import TestClient
 
 from odoo_mcp import server as srv
+from odoo_mcp import tools_write
 from odoo_mcp.bridge.client import BridgeAuthError, BridgeUnavailableError
 from odoo_mcp.bridge.runtime import BridgeIdentityError
 from odoo_mcp.bridge.seal import seal, unseal
 from odoo_mcp.bridge.surface import BridgeAppContext
 from odoo_mcp.bridge.write_app import build_write_bridge
 from odoo_mcp.bridge.write_config import load_write_config
+from odoo_mcp.tools_write import (
+    ERROR_TEXT_LIMIT,
+    REDACTED,
+    request_secrets,
+    safe_error_text,
+    scrub_secrets,
+)
 from tests import test_write_bridge as _base
 from tests.test_write_bridge import DIRECT, OWNER, FakeStagingOdoo, run
 
@@ -325,29 +334,75 @@ def make_staging(state):
     state.content_error = None
 
 
+def assert_fixed_refusal_text(text: str):
+    """The refusal is fixed text: no key, no raw exception, no database answer."""
+    assert "staging" in text
+    for leaked in (CANARY, "OSError", "odoo unreachable", "RuntimeError", "Traceback"):
+        assert leaked not in text
+
+
 @pytest.mark.parametrize("how", sorted(NOT_STAGING))
-def test_sign_in_against_a_non_neutralized_database_succeeds_today(http_world, how):
-    # TODAY'S BEHAVIOUR; phase 2 changes it. Only validate/execute are content
-    # checked, so a person whose database does not read as staging can still
-    # sign in and is handed tokens. The sign-in never asks the database.
+def test_sign_in_against_a_non_neutralized_database_is_refused_and_issues_no_token(
+    http_world, how
+):
     make_not_staging(http_world.state, how)
     with TestClient(http_world.build.app, base_url=BASE) as client:
         flow = sign_in(client)
-        assert flow.response.status_code == 302
-        assert code_of(flow.response) is not None, flow.response.headers["location"]
-        assert "error=" not in flow.response.headers["location"]
-        tokens = exchange_code(client, flow)
-        assert tokens.status_code == 200, tokens.text
-    assert http_world.probed, "the sign-in probe never ran"
-    assert content_checks(http_world.state) == [], "sign-in read the neutralized flag"
+        # The form comes back with the fixed refusal; no redirect, no auth code.
+        assert flow.response.status_code == 200
+        assert code_of(flow.response) is None
+        assert "location" not in flow.response.headers
+        assert_fixed_refusal_text(flow.response.text)
+        assert http_world.provider._codes == {}
+        # With no code there is nothing to exchange for tokens.
+        assert exchange_code(client, flow).status_code == 400
+    assert http_world.probed, "the key was never verified"
+    assert len(content_checks(http_world.state)) == 1
     assert http_world.state.mutations() == []
 
 
 @pytest.mark.parametrize("how", sorted(NOT_STAGING))
-def test_refresh_against_a_non_neutralized_database_succeeds_today(http_world, how):
-    # TODAY'S BEHAVIOUR; phase 2 changes it. A refresh re-verifies the login
-    # and key only, so a database that stopped reading as staging after
-    # sign-in still gets fresh tokens.
+def test_sign_in_refusal_is_audited_nowhere_with_the_key(
+    http_world, how, caplog, capsys
+):
+    caplog.set_level(logging.DEBUG)
+    make_not_staging(http_world.state, how)
+    with TestClient(http_world.build.app, base_url=BASE) as client:
+        sign_in(client)
+    captured = capsys.readouterr()
+    assert CANARY not in caplog.text + captured.out + captured.err
+    assert CANARY not in read_text(http_world.runtime.audit.path)
+    assert CANARY not in read_text(http_world.env["ODOO_MCP_AUDIT_LOG"])
+
+
+def test_sign_in_against_a_neutralized_database_is_allowed(http_world):
+    make_staging(http_world.state)
+    with TestClient(http_world.build.app, base_url=BASE) as client:
+        flow = sign_in(client)
+        assert flow.response.status_code == 302
+        assert code_of(flow.response) is not None
+        assert "error=" not in flow.response.headers["location"]
+        tokens = exchange_code(client, flow)
+        assert tokens.status_code == 200, tokens.text
+        assert tokens.json()["access_token"] and tokens.json()["refresh_token"]
+    assert len(content_checks(http_world.state)) == 1
+
+
+def test_a_refresh_against_a_neutralized_database_is_allowed(http_world):
+    make_staging(http_world.state)
+    with TestClient(http_world.build.app, base_url=BASE) as client:
+        flow = sign_in(client)
+        first = exchange_code(client, flow).json()
+        second = refresh(client, flow.client_id, first["refresh_token"])
+        assert second.status_code == 200, second.text
+        assert second.json()["access_token"] != first["access_token"]
+    assert len(content_checks(http_world.state)) == 2  # sign-in and refresh
+
+
+@pytest.mark.parametrize("how", sorted(NOT_STAGING))
+def test_refresh_after_the_database_stops_reading_as_neutralized_is_refused(
+    http_world, how
+):
     state = http_world.state
     make_staging(state)
     with TestClient(http_world.build.app, base_url=BASE) as client:
@@ -355,16 +410,50 @@ def test_refresh_against_a_non_neutralized_database_succeeds_today(http_world, h
         first = exchange_code(client, flow).json()
         make_not_staging(state, how)
         second = refresh(client, flow.client_id, first["refresh_token"])
-        assert second.status_code == 200, second.text
-        assert second.json()["access_token"]
-    assert content_checks(state) == []
+        assert second.status_code == 400, second.text
+        body = second.json()
+        assert body["error"] == "invalid_grant"
+        assert "access_token" not in body and "refresh_token" not in body
+        assert_fixed_refusal_text(body["error_description"])
+        # Not used up: once the database reads as staging again it still works.
+        make_staging(state)
+        third = refresh(client, flow.client_id, first["refresh_token"])
+        assert third.status_code == 200, third.text
+
+
+def test_an_rpc_error_carrying_the_key_at_sign_in_refuses_without_echo(http_world):
+    http_world.state.content_error = RuntimeError(f"transport failed; bearer {CANARY}")
+    with TestClient(http_world.build.app, base_url=BASE) as client:
+        flow = sign_in(client)
+    assert code_of(flow.response) is None
+    assert_fixed_refusal_text(
+        flow.response.text + json.dumps(dict(flow.response.headers))
+    )
+
+
+def test_a_wrong_key_still_says_the_login_failed_not_that_it_is_not_staging(
+    http_world, monkeypatch
+):
+    class Rejecting(WireOdoo):
+        def execute_method(self, model, method, *args, **kwargs):
+            raise BridgeAuthError("invalid credentials")
+
+    monkeypatch.setattr(
+        "odoo_mcp.bridge.client.build_user_client",
+        lambda **kw: Rejecting(http_world.state, kw["login"]),
+    )
+    with TestClient(http_world.build.app, base_url=BASE) as client:
+        flow = sign_in(client)
+    assert code_of(flow.response) is None
+    assert "Sign-in failed" in flow.response.text
+    assert content_checks(http_world.state) == []
 
 
 @pytest.mark.parametrize("how", sorted(NOT_STAGING))
-def test_a_session_signed_in_against_a_non_neutralized_database_can_write_nothing(
+def test_a_token_for_a_non_neutralized_database_can_write_nothing(
     http_world, how, caplog
 ):
-    """Whatever sign-in lets through, validate and execute refuse before Odoo is written.
+    """Even a token minted some other way is refused on every validate and execute.
 
     The execute half uses an approval minted while the database read as staging
     (the only way one can exist), then flips it, so execute is refused by the
@@ -410,14 +499,15 @@ def test_a_session_signed_in_against_a_non_neutralized_database_can_write_nothin
 
 
 @pytest.mark.parametrize("how", sorted(NOT_STAGING))
-def test_a_session_signed_in_against_a_non_neutralized_database_is_refused_over_http(
+def test_a_session_whose_database_stops_reading_as_staging_is_refused_over_http(
     http_world, how
 ):
     state = http_world.state
-    make_not_staging(state, how)
+    make_staging(state)
     with TestClient(http_world.build.app, base_url=BASE) as client:
         flow = sign_in(client)
         access = exchange_code(client, flow).json()["access_token"]
+        make_not_staging(state, how)  # the database stops reading as staging
         for name, arguments in (
             ("validate_write", ARGS),
             ("execute_approved_write", {"approval": {"token": "x"}, "confirm": True}),
@@ -837,44 +927,7 @@ def odoo_failure(where):
     return RuntimeError(f"connection to odoo failed in {where}; bearer {CANARY}")
 
 
-#: Sinks where today's code echoes an exception message that carries the key.
-#: Each is a real leak, held as a strict xfail (never weakened); fixing the
-#: leak makes the xfail fail loudly so the marker is removed with the fix.
-VALIDATE_LEAKS = {
-    "client result": "src/odoo_mcp/tools_write.py:888 validate_write returns str(e)",
-}
-EXECUTE_LEAKS = {
-    "client result": "src/odoo_mcp/tools_write.py:1103 execute gate returns str(e)",
-    "write audit": (
-        "src/odoo_mcp/tools_write.py:984 audit detail=report.get('error') "
-        "(the str(e) from :1103)"
-    ),
-}
-ELICIT_LEAKS = {
-    "client result": (
-        "src/odoo_mcp/tools_write.py:655 returns str(exc); echoed in the "
-        "error text at :938-944"
-    ),
-    "write audit": (
-        "src/odoo_mcp/tools_write.py:655 str(exc) written to the elicit audit "
-        "detail at :933"
-    ),
-}
-
-
-def _sink_params(leaky: dict[str, str]):
-    return [
-        pytest.param(
-            sink,
-            marks=pytest.mark.xfail(strict=True, reason=f"LEAK: {leaky[sink]}"),
-        )
-        if sink in leaky
-        else sink
-        for sink in SINKS
-    ]
-
-
-@pytest.mark.parametrize("sink", _sink_params(VALIDATE_LEAKS))
+@pytest.mark.parametrize("sink", SINKS)
 def test_an_odoo_exception_carrying_the_key_during_validate_is_not_echoed(
     http_world, leaks, sink
 ):
@@ -907,7 +960,7 @@ def validated_then_fail_on_write(http_world, leaks):
     return result
 
 
-@pytest.mark.parametrize("sink", _sink_params(EXECUTE_LEAKS))
+@pytest.mark.parametrize("sink", SINKS)
 def test_an_odoo_exception_carrying_the_key_during_execute_is_not_echoed(
     http_world, leaks, sink
 ):
@@ -916,7 +969,7 @@ def test_an_odoo_exception_carrying_the_key_during_execute_is_not_echoed(
     assert_clean(leaks, sinks=[sink])
 
 
-@pytest.mark.parametrize("sink", _sink_params({}))
+@pytest.mark.parametrize("sink", SINKS)
 def test_an_odoo_exception_carrying_the_key_in_the_content_check_is_not_echoed(
     http_world, leaks, sink
 ):
@@ -952,7 +1005,7 @@ def validated_then_elicit_raises(http_world, leaks, message):
     return result
 
 
-@pytest.mark.parametrize("sink", _sink_params(ELICIT_LEAKS))
+@pytest.mark.parametrize("sink", SINKS)
 def test_a_confirmation_exception_carrying_the_key_is_not_echoed(
     http_world, leaks, sink
 ):
@@ -1052,10 +1105,6 @@ def test_over_http_responses_never_echo_the_key_or_tokens(http_world):
             assert needle not in text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="LEAK: src/odoo_mcp/tools_write.py:888 validate_write returns str(e) to the client",
-)
 def test_over_http_an_odoo_exception_carrying_the_key_is_not_echoed(http_world):
     http_world.state.fail = {"fields_get": odoo_failure("fields_get")}
     issued = http_world.issue(key=CANARY)
@@ -1064,3 +1113,199 @@ def test_over_http_an_odoo_exception_carrying_the_key_is_not_echoed(http_world):
     assert response.status_code == 200
     assert tool_result(response)["success"] is False
     assert CANARY not in _texts(response)
+
+
+def test_a_returned_odoo_error_dict_carrying_the_key_is_not_echoed(http_world, leaks):
+    # get_model_fields reports failures as {"error": str(e)} instead of raising.
+    world = http_world.world
+
+    class ErrorDict(WireOdoo):
+        def get_model_fields(self, model):
+            return {"error": f"fields_get failed; Authorization: bearer {CANARY}"}
+
+    http_world.runtime.client_factory = lambda login, key: ErrorDict(
+        http_world.state, login
+    )
+    with as_user(http_world.token(leaks.issued)):
+        leaks.returned.append(world.fn("validate_write")(ctx=world.ctx(), **ARGS))
+    assert leaks.returned[-1]["success"] is False
+    assert_clean(leaks, expect_write_audit=False)
+
+
+def test_a_preview_exception_carrying_the_key_is_not_echoed(
+    http_world, leaks, monkeypatch
+):
+    def boom(**kwargs):
+        raise RuntimeError(f"preview failed; bearer {CANARY}")
+
+    monkeypatch.setattr(tools_write, "build_write_preview_report", boom)
+    with as_user(http_world.token(leaks.issued)):
+        leaks.returned.append(http_world.world.fn("preview_write")(**ARGS))
+    assert leaks.returned[-1]["success"] is False
+    assert_clean(leaks, expect_write_audit=False)
+
+
+def test_the_error_text_keeps_the_type_and_the_useful_part(http_world, leaks):
+    http_world.state.fail = {"fields_get": odoo_failure("fields_get")}
+    world = http_world.world
+    with as_user(http_world.token(leaks.issued)):
+        result = world.fn("validate_write")(ctx=world.ctx(), **ARGS)
+    assert result["error"].startswith(
+        "RuntimeError: connection to odoo failed in fields_get"
+    )
+    assert REDACTED in result["error"]
+
+
+def test_the_write_audit_detail_is_bounded(http_world, leaks):
+    result = validated_then_fail_on_write_with(
+        http_world, leaks, RuntimeError("x " * 2000 + CANARY)
+    )
+    assert len(result["error"]) <= ERROR_TEXT_LIMIT
+    for event in http_world.world.audit_events():
+        assert len(event["detail"] or "") <= ERROR_TEXT_LIMIT + 80
+    assert_clean(leaks)
+
+
+def validated_then_fail_on_write_with(http_world, leaks, error):
+    world = http_world.world
+    token = http_world.token(leaks.issued)
+    with as_user(token):
+        report = world.fn("validate_write")(ctx=world.ctx(), **ARGS)
+    http_world.state.fail = {"write": error}
+    with as_user(token):
+        result = run(
+            world.fn("execute_approved_write")(
+                ctx=world.ctx(),
+                approval=report["approval"],
+                confirm=True,
+                review=DIRECT,
+            )
+        )
+    leaks.returned.extend([report, result])
+    return result
+
+
+# --------------------------------------------------------------------------
+# The sanitizer itself
+# --------------------------------------------------------------------------
+
+
+def test_a_held_key_is_removed_wherever_it_appears():
+    key = "k3y/with+odd=chars&more"
+    text = (
+        f"plain {key}; encoded {urllib.parse.quote(key, safe='')}; "
+        f"plus {urllib.parse.quote_plus(key)}; json {json.dumps(key)[1:-1]}; end"
+    )
+    with request_secrets(key):
+        out = scrub_secrets(text)
+    assert key not in out
+    assert urllib.parse.quote(key, safe="") not in out
+    assert urllib.parse.quote_plus(key) not in out
+    assert out.count(REDACTED) == 4
+
+
+def test_held_secrets_nest_reset_and_ignore_trivial_values():
+    with request_secrets("outer-secret-1"):
+        with request_secrets("inner-secret-2", "ab", None, ""):
+            both = scrub_secrets("outer-secret-1 inner-secret-2 ab")
+        outer = scrub_secrets("outer-secret-1 inner-secret-2 ab")
+    after = scrub_secrets("outer-secret-1 inner-secret-2 ab")
+    assert "outer-secret-1" not in both and "inner-secret-2" not in both
+    assert both.endswith(" ab")  # too short to be a secret: left alone
+    assert "outer-secret-1" not in outer and "inner-secret-2" in outer
+    assert after == "outer-secret-1 inner-secret-2 ab"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Authorization: Bearer abc.def-123",
+        "authorization='bearer xyz789'",
+        "{'Authorization': 'bearer abc123', 'Accept': 'json'}",
+        '{"AUTHORIZATION": "Basic dXNlcjpwdw=="}',
+        "request headers: Authorization=token t0k3n; more",
+    ],
+)
+def test_authorization_headers_are_scrubbed_without_a_held_secret(text):
+    out = scrub_secrets(text)
+    for leaked in ("abc.def-123", "xyz789", "abc123", "dXNlcjpwdw", "t0k3n"):
+        assert leaked not in out
+    assert REDACTED in out
+
+
+@pytest.mark.parametrize("word", ["bearer", "Bearer", "BEARER"])
+def test_bearer_values_are_scrubbed_in_any_case(word):
+    out = scrub_secrets(f"proxy said {word} s3cr3tvalue; retry")
+    assert "s3cr3tvalue" not in out
+    assert out.startswith("proxy said bearer " + REDACTED)
+    assert out.endswith("; retry")
+
+
+def test_long_token_like_runs_are_scrubbed_but_identifiers_survive():
+    hex40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    b64url = "Zm9vYmFyLWJhei1xdXV4LWNvcmdlLWdyYXVsdC0xMjM0NQ"
+    ident = "x_studio_a_very_long_custom_field_name_here"
+    env_name = "ODOO_MCP_ATTACHMENT_UPLOAD_ROOTS_AND_MORE"
+    short = "abc123-def456"
+    out = scrub_secrets(f"{hex40} {b64url} {ident} {env_name} {short}")
+    assert hex40 not in out and b64url not in out
+    assert ident in out and env_name in out and short in out
+
+
+def test_sealed_token_strings_are_scrubbed_with_no_secret_in_hand(world):
+    issued = world.build.provider._issue("c", 1, OWNER, CANARY, ["odoo.read"])
+    text = f"a={issued.access_token} r={issued.refresh_token}"
+    out = scrub_secrets(text)
+    assert issued.access_token not in out and issued.refresh_token not in out
+
+
+def test_an_exception_is_reported_as_its_type_and_a_bounded_message():
+    assert (
+        safe_error_text(ValueError("model must be set"))
+        == "ValueError: model must be set"
+    )
+    assert safe_error_text(KeyError()) == "KeyError"
+    long = safe_error_text(RuntimeError("y" * 5000))
+    assert len(long) == ERROR_TEXT_LIMIT and long.endswith("\u2026")
+    assert safe_error_text("plain text") == "plain text"
+
+
+def test_a_broken_exception_text_neither_raises_nor_leaks():
+    class Broken(Exception):
+        def __str__(self):
+            raise RuntimeError(CANARY)
+
+    assert safe_error_text(Broken()) == "Broken"
+
+
+def test_scrubbing_is_idempotent():
+    with request_secrets(CANARY):
+        once = safe_error_text(
+            RuntimeError(f"bearer {CANARY} Authorization: bearer abc")
+        )
+        assert safe_error_text(once) == once
+
+
+def test_an_unexpected_exception_escaping_a_write_tool_is_re_raised_scrubbed(
+    http_world, leaks, monkeypatch
+):
+    """The wrapper's re-raise: the SDK turns it into client text, so scrub it."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from odoo_mcp.bridge import write_surface
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f"gate exploded near {CANARY} bearer {CANARY}")
+
+    monkeypatch.setattr(write_surface, "_before", boom)
+    world = http_world.world
+    token = http_world.token(leaks.issued)
+    with as_user(token), pytest.raises(ToolError) as raised:
+        world.fn("validate_write")(ctx=world.ctx(), **ARGS)
+    text = str(raised.value)
+    leaks.returned.append(text)
+    assert text.startswith("RuntimeError: gate exploded near"), text
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    assert http_world.state.mutations() == []
+    assert_clean(leaks, expect_write_audit=False)
+    assert "exception:RuntimeError" in read_text(http_world.runtime.audit.path)

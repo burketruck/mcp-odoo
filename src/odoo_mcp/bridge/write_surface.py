@@ -23,8 +23,11 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from ..odoo_client import OdooClient
 from ..server_core import mcp
+from ..tools_write import request_secrets, safe_error_text
 from .client import BRIDGE_RPC_METHODS, BridgeMethodRefused
 from .runtime import BridgeIdentityError, BridgeRuntime, current_user
 from .surface import SurfaceError, _registry, strip_non_tool_surface
@@ -292,6 +295,23 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
             return None, None
         return user.uid, user.login
 
+    def secrets_in_hand() -> tuple[str, ...]:
+        """The caller's API key and bearer token: never to be repeated in error text."""
+        try:
+            user = current_user()
+        except BridgeIdentityError:
+            return ()
+        return (user.odoo_key, user.token)
+
+    def sanitized(exc: BaseException) -> ToolError:
+        """An unexpected exception, re-raised with its text scrubbed and bounded.
+
+        The SDK turns a raised exception into the error text the client sees, so
+        the original message (which may repeat a secret) never leaves as is.
+        """
+        with request_secrets(*secrets_in_hand()):
+            return ToolError(safe_error_text(exc))
+
     if inspect.iscoroutinefunction(original):
 
         @functools.wraps(original)
@@ -299,17 +319,18 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
             started = time.perf_counter()
             uid, login = identity()
             try:
-                outcome, refusal = _before(name, runtime, kwargs)
-                if refusal is not None:
-                    result: Any = refusal
-                else:
-                    result = await original(*args, **kwargs)
-                    outcome = _after(name, runtime, result)
+                with request_secrets(*secrets_in_hand()):
+                    outcome, refusal = _before(name, runtime, kwargs)
+                    if refusal is not None:
+                        result: Any = refusal
+                    else:
+                        result = await original(*args, **kwargs)
+                        outcome = _after(name, runtime, result)
             except BridgeIdentityError as exc:
                 outcome, result = "unauthenticated", _error(name, str(exc))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - re-raised, text scrubbed
                 audit(started, uid, login, kwargs, f"exception:{type(exc).__name__}")
-                raise
+                raise sanitized(exc) from None
             audit(started, uid, login, kwargs, outcome)
             return result
 
@@ -322,17 +343,18 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
         started = time.perf_counter()
         uid, login = identity()
         try:
-            outcome, refusal = _before(name, runtime, kwargs)
-            if refusal is not None:
-                result: Any = refusal
-            else:
-                result = original(*args, **kwargs)
-                outcome = _after(name, runtime, result)
+            with request_secrets(*secrets_in_hand()):
+                outcome, refusal = _before(name, runtime, kwargs)
+                if refusal is not None:
+                    result: Any = refusal
+                else:
+                    result = original(*args, **kwargs)
+                    outcome = _after(name, runtime, result)
         except BridgeIdentityError as exc:
             outcome, result = "unauthenticated", _error(name, str(exc))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - re-raised, text scrubbed
             audit(started, uid, login, kwargs, f"exception:{type(exc).__name__}")
-            raise
+            raise sanitized(exc) from None
         audit(started, uid, login, kwargs, outcome)
         return result
 
