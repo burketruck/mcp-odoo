@@ -31,8 +31,9 @@ SUPPORTED_TRANSPORTS = {"xmlrpc", "json2"}
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow a redirect: the 3xx surfaces as an ``HTTPError``.
 
-    A JSON-2 call carries a bearer key and a request body. Following a
-    redirect would re-send the body (307/308) to wherever the answer points.
+    A JSON-2 call carries a bearer key. The stdlib handler would follow a
+    301/302/303 as a GET to wherever the answer points, copying the
+    Authorization header to that host. (It already refused a POST 307/308.)
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]

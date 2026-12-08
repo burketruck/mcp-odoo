@@ -75,6 +75,12 @@ binding; a second execute needs a fresh `validate_write` and is refused
 ("has not been validated") without a card. An accepted answer drops them after
 the write, whether it landed or failed.
 
+Known gap (review of 2026-12-08): an answer that a later no-human check then
+refuses (the rate limit in the wrapper, a failed staging read in the second
+round, or a malformed answer the SDK rejects) is neither spent nor audited, so
+the next execute asks again. It never lets a write through without a fresh
+answer.
+
 | Client posture | Result |
 |---|---|
 | `elicitation: {"form": {...}}` at protocol 2026-07-28 or later | asked |
@@ -148,7 +154,7 @@ call with uid, login, tool, model, value field names (never values), record
 count and outcome (`ok`, `error`, `refused:instance`, `refused:owner`,
 `rate_limited`, `unauthenticated`, `exception:<Type>`). The write-event log
 (`ODOO_MCP_AUDIT_LOG`) records each preview, validate, confirmation
-and execute. Every confirmation request writes exactly one `elicit` row,
+and execute. Every confirmation request that the tool body sees writes one `elicit` row (see the known gap above),
 accepts included, with outcome `accepted`, `declined`, `cancelled`, `blocked`
 or `timed_out`, plus the client's name, version and declared posture and
 `elapsed_ms`. All detail text goes through the same sanitizer as error text.
