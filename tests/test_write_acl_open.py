@@ -323,3 +323,14 @@ def test_live_check_applies_qualified_patterns_to_line_comodels():
 def test_deny_write_fields_must_be_a_list():
     with pytest.raises(WriteAclError, match="deny_write_fields"):
         open_acl(deny_write_fields="categ_id")
+
+
+def test_open_rule_writes_get_the_quiet_context_and_named_rules_do_not():
+    from odoo_mcp.write_acl import OPEN_RULE_QUIET_CONTEXT
+
+    acl = open_acl({"project.task": {"operations": {"write": {"fields": ["name"], "max_records": 5}}}})
+    assert acl.forced_context("default", "sale.order") == OPEN_RULE_QUIET_CONTEXT
+    assert acl.forced_context("default", "project.task") == {}
+    assert acl.forced_context("default", "account.move") == {}
+    both = WriteAclSet([acl, open_acl()])
+    assert both.forced_context("default", "project.task") == OPEN_RULE_QUIET_CONTEXT

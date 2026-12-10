@@ -1390,6 +1390,12 @@ def _execute_approved_write_gated(
         if dry_run:
             return {"success": True, "dry_run": True}
 
+        # An open-rule write runs quiet: the server adds the keys, the caller
+        # never can (check_write refuses them in the payload).
+        forced = write_acl.forced_context(acl_instance, model)
+        if forced:
+            kwargs["context"] = {**context, **forced}
+
         result = odoo.execute_method(model, operation, *args, **kwargs)
         app_context.write_approvals.pop(str(approval.get("token", "")), None)
         return {

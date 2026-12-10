@@ -87,6 +87,12 @@ globs (`account.*`, `property_account_*`); a field pattern may name its
 models as `model_glob:field_glob` (`product.*:is_storable`). It is meant for a disposable,
 neutralized test database behind a dedicated Odoo user; never for production.
 
+Every create and write the open rule governs runs with `tracking_disable`,
+`mail_notrack`, `mail_create_nolog`, `mail_create_nosubscribe` and
+`mail_auto_subscribe_no_notify` set by the server: no tracking message, no
+creation log, no follower added, no assignment notice. A caller still cannot
+put any of these keys in its own payload.
+
 ```json
 "write_acl": {
   "default": {

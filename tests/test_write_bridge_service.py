@@ -78,6 +78,12 @@ class FakeServiceOdoo(FakeStagingOdoo):
         super().__init__(state, login)
         self.url, self.db = url, db
 
+    def execute_method(self, model, method, *args, **kwargs):
+        if method == "fields_get":
+            self.state.rpcs.append((model, method, args, kwargs))
+            return dict(self.FIELDS)
+        return super().execute_method(model, method, *args, **kwargs)
+
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -227,8 +233,10 @@ class World(_base.World):
     pass
 
 
-def build(tmp_path, monkeypatch, *, state=None, client_url=URL, client_db=DB):
+def build(tmp_path, monkeypatch, *, state=None, client_url=URL, client_db=DB, write_acl=None):
     env = service_env(tmp_path)
+    if write_acl is not None:
+        write_policy(tmp_path, write_acl=write_acl)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("ODOO_MCP_ELICIT_WRITES", raising=False)
@@ -379,3 +387,45 @@ def test_per_call_pin_check_refuses_a_moved_client(world):
     result = execute(world, approval)
     assert result["success"] is False and "pinned" in result["error"]
     assert world.state.mutations() == []
+
+
+OPEN_ACL = {
+    "default": {
+        "*": {
+            "operations": {"create": {"max_records": 100}, "write": {"max_records": 100}},
+            "deny_models": ["account.*", "mail.*"],
+        }
+    }
+}
+
+
+def test_an_open_rule_write_runs_with_notifications_off(tmp_path, monkeypatch, restore_global_mcp):
+    w = build(tmp_path, monkeypatch, write_acl=OPEN_ACL)
+    try:
+        approval = validated(w, record_ids=(7,))
+        assert execute(w, approval)["success"] is True
+        ((model, op, args, kwargs),) = w.state.mutations()
+        assert (model, op, args) == ("project.task", "write", ([7], {"stage_id": 2}))
+        assert kwargs["context"]["tracking_disable"] is True
+        assert kwargs["context"]["mail_create_nosubscribe"] is True
+        assert kwargs["context"]["mail_auto_subscribe_no_notify"] is True
+    finally:
+        w.build.undo()
+
+
+def test_the_caller_still_cannot_set_the_quiet_keys(tmp_path, monkeypatch, restore_global_mcp):
+    w = build(tmp_path, monkeypatch, write_acl=OPEN_ACL)
+    try:
+        args = {
+            "model": "project.task",
+            "operation": "write",
+            "values": {"stage_id": 2},
+            "record_ids": [7],
+            "context": {"tracking_disable": True},
+        }
+        with bot():
+            preview = w.fn("preview_write")(**args)
+        assert preview["success"] is False
+        assert w.state.mutations() == []
+    finally:
+        w.build.undo()
