@@ -281,3 +281,45 @@ def test_live_read_errors_fail_closed():
 def test_live_checks_every_entry_of_a_batch_create():
     refusal = live(None, op="create", ids=(), values_list=[{"note": "a"}, {"nope": 1}])
     assert refusal is not None and "no field nope" in refusal
+
+
+# --------------------------------------------------------------------------
+# Model-qualified and write-only field denials
+# --------------------------------------------------------------------------
+
+
+def qualified_acl():
+    return open_acl(
+        deny_fields=["standard_price", "product.*:is_storable"],
+        deny_write_fields=["product.template:categ_id", "sale.order.line:name"],
+    )
+
+
+def test_a_qualified_field_pattern_applies_only_to_its_models():
+    acl = qualified_acl()
+    assert acl.check_write("default", "product.template", "create", values={"is_storable": True})
+    assert acl.check_write("default", "stock.lot", "write", values={"is_storable": True}, record_ids=[1]) is None
+
+
+def test_write_only_denials_let_a_create_set_the_field():
+    acl = qualified_acl()
+    assert acl.check_write("default", "product.template", "create", values={"categ_id": 3}) is None
+    refusal = acl.check_write("default", "product.template", "write", values={"categ_id": 3}, record_ids=[1])
+    assert refusal is not None and "categ_id" in refusal
+
+
+def test_live_check_applies_qualified_patterns_to_line_comodels():
+    acl = qualified_acl()
+    odoo = FakeOdoo(lines={10: [1, "SO1"]})
+    create_line = {"order_line": [[0, 0, {"name": "new"}]]}
+    assert acl.check_write("default", "sale.order", "write", values=create_line, record_ids=[1]) is None
+    assert check_guards(acl, odoo, "default", "sale.order", "write", create_line, [1]) is None
+    update_line = {"order_line": [[1, 10, {"name": "renamed"}]]}
+    assert acl.check_write("default", "sale.order", "write", values=update_line, record_ids=[1]) is None
+    refusal = check_guards(acl, odoo, "default", "sale.order", "write", update_line, [1])
+    assert refusal is not None and "denied" in refusal
+
+
+def test_deny_write_fields_must_be_a_list():
+    with pytest.raises(WriteAclError, match="deny_write_fields"):
+        open_acl(deny_write_fields="categ_id")

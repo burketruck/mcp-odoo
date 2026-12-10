@@ -83,7 +83,8 @@ out of `fields` stays at Odoo's default (draft for `account.move`).
 One key per instance, `"*"`, opens every model the instance's named rules do
 not list, except those matching `deny_models`, for `create` and `write` only,
 every field except those matching `deny_fields`. Patterns are case-sensitive
-globs (`account.*`, `property_account_*`). It is meant for a disposable,
+globs (`account.*`, `property_account_*`); a field pattern may name its
+models as `model_glob:field_glob` (`product.*:is_storable`). It is meant for a disposable,
 neutralized test database behind a dedicated Odoo user; never for production.
 
 ```json
@@ -92,7 +93,8 @@ neutralized test database behind a dedicated Odoo user; never for production.
     "*": {
       "operations": {"create": {"max_records": 100}, "write": {"max_records": 100}},
       "deny_models": ["account.*", "res.users", "res.groups", "ir.rule"],
-      "deny_fields": ["standard_price", "property_account_*"]
+      "deny_fields": ["standard_price", "property_account_*"],
+      "deny_write_fields": ["product.template:categ_id"]
     }
   }
 }

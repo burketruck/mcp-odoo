@@ -185,6 +185,22 @@ def _matches(name: str, patterns: Tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
+def _field_matches(model: Optional[str], name: str, patterns: Tuple[str, ...]) -> bool:
+    """A field pattern is ``field_glob`` or ``model_glob:field_glob``.
+
+    With ``model`` unknown (``None``), only unqualified patterns are tried; the
+    live check, which knows every comodel, tries them all.
+    """
+    for pattern in patterns:
+        model_glob, sep, field_glob = pattern.rpartition(":")
+        if not sep:
+            if fnmatch.fnmatchcase(name, pattern):
+                return True
+        elif model is not None and fnmatch.fnmatchcase(model, model_glob) and fnmatch.fnmatchcase(name, field_glob):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class OpenRule:
     """Every model but the denied ones, every field but the denied ones."""
@@ -192,9 +208,16 @@ class OpenRule:
     max_records: Dict[str, int]
     deny_models: Tuple[str, ...]
     deny_fields: Tuple[str, ...]
+    #: Denied on write (and line update) only; a create may set them.
+    deny_write_fields: Tuple[str, ...] = ()
 
     def covers(self, model: str) -> bool:
         return not _matches(model, self.deny_models)
+
+    def denies_field(self, model: Optional[str], name: str, op: str) -> bool:
+        if _field_matches(model, name, self.deny_fields):
+            return True
+        return op == "write" and _field_matches(model, name, self.deny_write_fields)
 
 
 class WriteAcl:
@@ -366,7 +389,7 @@ class WriteAcl:
         if not entries:
             return f"write_acl ({self.path}): a {op} on {model} must carry values."
         for entry in entries:
-            denied = sorted(str(k) for k in entry if _matches(str(k), rule.deny_fields))
+            denied = sorted(str(k) for k in entry if rule.denies_field(model, str(k), op))
             if denied:
                 return (
                     f"write_acl ({self.path}): fields {denied} on {model} are denied "
@@ -418,7 +441,9 @@ class WriteAcl:
                 if code == 1 and not _is_int_id(item[1]):
                     return f"write_acl ({self.path}): {model}.{name} update command needs a line id."
                 line = item[2]
-                denied = sorted(str(k) for k in line if _matches(str(k), rule.deny_fields))
+                # The comodel is not known here; the live check tries qualified patterns.
+                line_op = "create" if code == 0 else "write"
+                denied = sorted(str(k) for k in line if rule.denies_field(None, str(k), line_op))
                 if denied:
                     return (
                         f"write_acl ({self.path}): line fields {denied} on "
@@ -718,7 +743,13 @@ def _check_open_live(
                     for command in value:
                         if not (isinstance(command, (list, tuple)) and command[0] in (0, 1)):
                             continue
+                        line_op = "create" if command[0] == 0 else "write"
                         for key, sub in sorted(command[2].items(), key=lambda kv: str(kv[0])):
+                            if rule.denies_field(comodel, str(key), line_op):
+                                return (
+                                    f"write_acl ({acl.path}): line field {key} on "
+                                    f"{comodel} is denied with this connector."
+                                )
                             sub_meta = sub_fields.get(key)
                             if not isinstance(sub_meta, dict):
                                 return (
@@ -1091,7 +1122,9 @@ def _parse_open_rule(where: str, spec: Any) -> OpenRule:
     """Parse the ``"*"`` rule: create/write only, a non-empty deny list."""
     if not isinstance(spec, dict):
         raise WriteAclError(f"{where} must be an object")
-    unknown = sorted(set(spec) - {"operations", "deny_models", "deny_fields", "comment"})
+    unknown = sorted(
+        set(spec) - {"operations", "deny_models", "deny_fields", "deny_write_fields", "comment"}
+    )
     if unknown:
         raise WriteAclError(f"{where} has unknown keys {unknown}")
     ops = spec.get("operations")
@@ -1117,6 +1150,9 @@ def _parse_open_rule(where: str, spec: Any) -> OpenRule:
         max_records=limits,
         deny_models=_patterns(f"{where}.deny_models", spec.get("deny_models"), required=True),
         deny_fields=_patterns(f"{where}.deny_fields", spec.get("deny_fields", []), required=False),
+        deny_write_fields=_patterns(
+            f"{where}.deny_write_fields", spec.get("deny_write_fields", []), required=False
+        ),
     )
 
 
