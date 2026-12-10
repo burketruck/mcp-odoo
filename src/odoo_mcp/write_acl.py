@@ -49,6 +49,15 @@ Semantics:
   create must carry; ``record_domain`` must match every record a write or
   unlink names, read from Odoo; ``one2many`` limits line commands to create
   and update, with listed line fields, on the touched records' own lines.
+- **Open rule** (optional, one per instance, key ``"*"``): any model not listed
+  by name and not matching ``deny_models`` may be created or written, every
+  field except those matching ``deny_fields``, up to ``max_records``. Never
+  unlink, never ``default_*`` context. Relational values are checked twice:
+  statically for shape, then against live ``fields_get`` (a one2many takes
+  only create and update line commands on the touched records' own lines, a
+  many2many only links unless its comodel is allowed, and no nested command
+  reaches a denied model or field). Meant for a disposable test database; the
+  Odoo user's own rights remain the boundary for what Odoo's own code does.
 - ``chatter_post`` is refused on a governed instance, and ``execute_method``
   runs only methods the classifier calls read-only there: the side-effect
   allowlist and ``ODOO_MCP_ALLOW_UNKNOWN_METHODS`` do not apply.
@@ -66,6 +75,7 @@ Semantics:
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -161,6 +171,32 @@ class ModelWriteRule:
     one2many: Dict[str, One2manyRule] = field(default_factory=dict)
 
 
+#: Operations an open rule may allow. Never unlink.
+OPEN_OPERATIONS = frozenset({"create", "write"})
+#: The open rule's key in an instance's block.
+OPEN_RULE_KEY = "*"
+#: Line commands an open rule accepts before field types are known:
+#: create (0), update (1), unlink-link (3), link (4), replace-with-ids (6).
+_OPEN_STATIC_CODES = frozenset({0, 1, 3, 4, 6})
+
+
+def _matches(name: str, patterns: Tuple[str, ...]) -> bool:
+    """Case-sensitive glob match (``account.*``, ``property_account_*``)."""
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+@dataclass(frozen=True)
+class OpenRule:
+    """Every model but the denied ones, every field but the denied ones."""
+
+    max_records: Dict[str, int]
+    deny_models: Tuple[str, ...]
+    deny_fields: Tuple[str, ...]
+
+    def covers(self, model: str) -> bool:
+        return not _matches(model, self.deny_models)
+
+
 class WriteAcl:
     """Validated per-(instance, model) write rules."""
 
@@ -168,11 +204,22 @@ class WriteAcl:
         self,
         by_instance: Optional[Dict[str, Dict[str, ModelWriteRule]]],
         path: Optional[str] = None,
+        open_rules: Optional[Dict[str, OpenRule]] = None,
     ) -> None:
         # ``None`` means no write_acl key at all (pass-through); an empty
         # mapping means the key is present and allows nothing anywhere.
         self._by_instance = by_instance
         self.path = path
+        self._open: Dict[str, OpenRule] = dict(open_rules or {})
+
+    def open_rule(self, instance: str, model: str) -> Optional[OpenRule]:
+        """The open rule that governs ``model``, when no named rule does."""
+        if self._by_instance is None or self.rule(instance, model) is not None:
+            return None
+        rule = self._open.get(instance)
+        if rule is None or not rule.covers(model):
+            return None
+        return rule
 
     def active(self) -> bool:
         return self._by_instance is not None
@@ -208,7 +255,17 @@ class WriteAcl:
             return None
         op = str(operation or "").strip().lower()
         rule = self.rule(instance, model)
+        open_rule = self.open_rule(instance, model) if rule is None else None
+        if open_rule is not None:
+            return self._check_open(
+                model, op, open_rule, values, values_list, record_ids, context
+            )
         if rule is None:
+            if self._open.get(instance) is not None:
+                return (
+                    f"write_acl ({self.path}): model {model} is denied on instance "
+                    f"'{instance}' with this connector (Tier 3 / deny list)."
+                )
             return (
                 f"write_acl ({self.path}): model {model} is not writable on "
                 f"instance '{instance}' with this connector."
@@ -268,6 +325,111 @@ class WriteAcl:
                     )
                     if refusal is not None:
                         return refusal
+        return None
+
+    def _check_open(
+        self,
+        model: str,
+        op: str,
+        rule: OpenRule,
+        values: Optional[Dict[str, Any]],
+        values_list: Optional[List[Dict[str, Any]]],
+        record_ids: Optional[Iterable[Any]],
+        context: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Static checks of the open rule: operation, count, context, names, shapes."""
+        limit = rule.max_records.get(op)
+        if limit is None:
+            return (
+                f"write_acl ({self.path}): operation '{op}' is not allowed on "
+                f"{model} (allowed: {sorted(rule.max_records)})."
+            )
+        if context:
+            extra = sorted(str(key) for key in context if key not in ALLOWED_CONTEXT_KEYS)
+            if extra:
+                return (
+                    f"write_acl ({self.path}): context keys {extra} are not "
+                    f"allowed on a scoped write (allowed: {sorted(ALLOWED_CONTEXT_KEYS)})."
+                )
+        entries: List[Dict[str, Any]] = [values] if values else []
+        if values_list is not None:
+            entries += [entry for entry in values_list if isinstance(entry, dict)]
+        if op == "write":
+            count = len(list(record_ids or []))
+        else:
+            count = len(values_list) if values_list is not None else 1
+        if count > limit:
+            return (
+                f"write_acl ({self.path}): {count} records exceeds the "
+                f"{limit}-record limit for {op} on {model}; split the batch."
+            )
+        if not entries:
+            return f"write_acl ({self.path}): a {op} on {model} must carry values."
+        for entry in entries:
+            denied = sorted(str(k) for k in entry if _matches(str(k), rule.deny_fields))
+            if denied:
+                return (
+                    f"write_acl ({self.path}): fields {denied} on {model} are denied "
+                    "with this connector (Tier 3 / deny list)."
+                )
+            for key, value in sorted(entry.items(), key=lambda kv: str(kv[0])):
+                refusal = self._open_value_shape(model, str(key), value, rule, nested=False)
+                if refusal is not None:
+                    return refusal
+        return None
+
+    def _open_value_shape(
+        self, model: str, name: str, value: Any, rule: OpenRule, *, nested: bool
+    ) -> Optional[str]:
+        """Scalars pass; lists must be ids or allowed commands; one level of nesting."""
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return None
+        if not isinstance(value, (list, tuple)):
+            return (
+                f"write_acl ({self.path}): {model}.{name} takes a single value, a list "
+                "of ids or line commands with this connector."
+            )
+        if nested:
+            if _is_id_list(value):
+                return None
+            return (
+                f"write_acl ({self.path}): {model}.{name} inside a line command "
+                "takes existing ids only with this connector (no nested create, "
+                "update or delete)."
+            )
+        for item in value:
+            if _is_int_id(item):
+                continue
+            if not isinstance(item, (list, tuple)) or not item or item[0] not in _OPEN_STATIC_CODES:
+                return (
+                    f"write_acl ({self.path}): {model}.{name} takes only create (0), "
+                    "update (1), unlink-link (3), link (4) and replace (6) commands "
+                    "with this connector; never delete (2) or clear (5)."
+                )
+            code = item[0]
+            if code in (0, 1):
+                if len(item) != 3 or not isinstance(item[2], dict):
+                    return (
+                        f"write_acl ({self.path}): {model}.{name} line command "
+                        f"{code} needs a values object."
+                    )
+                if code == 0 and item[1] not in (0, False):
+                    return f"write_acl ({self.path}): {model}.{name} create command is malformed."
+                if code == 1 and not _is_int_id(item[1]):
+                    return f"write_acl ({self.path}): {model}.{name} update command needs a line id."
+                line = item[2]
+                denied = sorted(str(k) for k in line if _matches(str(k), rule.deny_fields))
+                if denied:
+                    return (
+                        f"write_acl ({self.path}): line fields {denied} on "
+                        f"{model}.{name} are denied with this connector."
+                    )
+                for key, sub in sorted(line.items(), key=lambda kv: str(kv[0])):
+                    refusal = self._open_value_shape(model, f"{name}.{key}", sub, rule, nested=True)
+                    if refusal is not None:
+                        return refusal
+            elif not _is_id_list([item]):
+                return f"write_acl ({self.path}): {model}.{name} link command is malformed."
         return None
 
     def _check_line_commands(
@@ -451,6 +613,133 @@ def _check_record_scope(
     return None
 
 
+_FIELDS_GET_ATTRIBUTES = ["type", "relation", "relation_field"]
+_X2MANY = ("one2many", "many2many")
+
+
+def _fields_of(odoo: Any, model: str) -> Dict[str, Any]:
+    fields = odoo.execute_method(model, "fields_get", attributes=_FIELDS_GET_ATTRIBUTES)
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError("fields_get returned nothing")
+    return fields
+
+
+def _check_open_live(
+    acl: WriteAcl,
+    odoo: Any,
+    model: str,
+    op: str,
+    rule: OpenRule,
+    values: Optional[Dict[str, Any]],
+    record_ids: Optional[Iterable[Any]],
+    values_list: Optional[List[Dict[str, Any]]],
+) -> Optional[str]:
+    """Check an open-rule payload against live field types. Fails closed.
+
+    Every field must exist (a field the read mask hides does not). A one2many
+    takes only create (0) and, on a write, update (1) of lines that belong to
+    the touched records, on a comodel that is not denied. A many2many may link
+    and unlink freely, but create or update only on a comodel that is not
+    denied. Line values are checked against the comodel's own fields: no
+    denied or unknown field, and an x2many there takes existing ids on a
+    many2many only.
+    """
+    entries: List[Dict[str, Any]] = [values] if values else []
+    entries += [e for e in values_list or [] if isinstance(e, dict)]
+    ids = sorted({int(r) for r in record_ids or []})
+    try:
+        fields = _fields_of(odoo, model)
+        comodel_fields: Dict[str, Dict[str, Any]] = {}
+        for entry in entries:
+            for name, value in sorted(entry.items(), key=lambda kv: str(kv[0])):
+                meta = fields.get(name)
+                if not isinstance(meta, dict):
+                    return (
+                        f"write_acl ({acl.path}): {model} has no field {name} this "
+                        "connector can write."
+                    )
+                ftype = meta.get("type")
+                if ftype not in _X2MANY:
+                    if isinstance(value, (list, tuple)) and ftype != "many2one":
+                        return (
+                            f"write_acl ({acl.path}): {model}.{name} is not a "
+                            "relational list field."
+                        )
+                    if ftype == "many2one" and isinstance(value, (list, tuple)):
+                        return f"write_acl ({acl.path}): {model}.{name} takes one id."
+                    continue
+                comodel = str(meta.get("relation") or "")
+                writes_comodel = any(
+                    isinstance(c, (list, tuple)) and c and c[0] in (0, 1)
+                    for c in (value if isinstance(value, (list, tuple)) else [])
+                )
+                if ftype == "one2many":
+                    if not isinstance(value, (list, tuple)) or not all(
+                        isinstance(c, (list, tuple)) and c and c[0] in (0, 1) for c in value
+                    ):
+                        return (
+                            f"write_acl ({acl.path}): {model}.{name} is a one2many: "
+                            "only create (0) and update (1) line commands with this "
+                            "connector."
+                        )
+                    if any(c[0] == 1 for c in value):
+                        if op != "write" or not ids:
+                            return (
+                                f"write_acl ({acl.path}): {model}.{name} update (1) "
+                                "is allowed only on a write of named records."
+                            )
+                        inverse = str(meta.get("relation_field") or "")
+                        line_ids = sorted({int(c[1]) for c in value if c[0] == 1})
+                        if not inverse:
+                            return (
+                                f"write_acl ({acl.path}): {model}.{name} has no "
+                                "inverse field to check line owners; refusing."
+                            )
+                        lines = odoo.execute_method(
+                            comodel, "read", line_ids, [inverse],
+                            context={"active_test": False},
+                        )
+                        owners = {_id_of(row.get(inverse)) for row in lines or []}
+                        if len(lines or []) != len(line_ids) or not owners <= set(ids):
+                            return (
+                                f"write_acl ({acl.path}): {model}.{name} updates lines "
+                                f"that do not belong to the {model} records named."
+                            )
+                if writes_comodel:
+                    if _matches(comodel, rule.deny_models):
+                        return (
+                            f"write_acl ({acl.path}): {model}.{name} would create or "
+                            f"change {comodel} records, which are denied with this "
+                            "connector (Tier 3 / deny list)."
+                        )
+                    if comodel not in comodel_fields:
+                        comodel_fields[comodel] = _fields_of(odoo, comodel)
+                    sub_fields = comodel_fields[comodel]
+                    for command in value:
+                        if not (isinstance(command, (list, tuple)) and command[0] in (0, 1)):
+                            continue
+                        for key, sub in sorted(command[2].items(), key=lambda kv: str(kv[0])):
+                            sub_meta = sub_fields.get(key)
+                            if not isinstance(sub_meta, dict):
+                                return (
+                                    f"write_acl ({acl.path}): {comodel} has no field "
+                                    f"{key} this connector can write."
+                                )
+                            if isinstance(sub, (list, tuple)):
+                                if sub_meta.get("type") != "many2many":
+                                    return (
+                                        f"write_acl ({acl.path}): {comodel}.{key} inside "
+                                        "a line command takes existing ids on a "
+                                        "many2many only."
+                                    )
+    except Exception as exc:  # fail closed on any read error
+        return (
+            f"write_acl ({acl.path}): the write on {model} could not be checked "
+            f"against live field types ({type(exc).__name__}); refusing the write."
+        )
+    return None
+
+
 def check_guards(
     acl: WriteAcl,
     odoo: Any,
@@ -483,7 +772,13 @@ def check_guards(
         return None
     rule = acl.rule(instance, model)
     if rule is None:
-        return None
+        open_rule = acl.open_rule(instance, model)
+        if open_rule is None:
+            return None
+        return _check_open_live(
+            acl, odoo, model, str(operation or "").strip().lower(), open_rule,
+            values, record_ids, values_list,
+        )
     op = str(operation or "").strip().lower()
     refusal = _check_record_scope(acl, odoo, model, op, rule, values, record_ids)
     if refusal is not None:
@@ -715,14 +1010,18 @@ def parse_write_acl(data: Dict[str, Any], path: Optional[str] = None) -> WriteAc
     if not isinstance(acl, dict):
         raise WriteAclError(f"'{WRITE_ACL_KEY}' must be an object")
     by_instance: Dict[str, Dict[str, ModelWriteRule]] = {}
+    open_rules: Dict[str, OpenRule] = {}
     for instance, models in acl.items():
         if not isinstance(models, dict):
             raise WriteAclError(f"write_acl['{instance}'] must be an object")
         rules: Dict[str, ModelWriteRule] = {}
         for model, spec in models.items():
             where = f"write_acl['{instance}']['{model}']"
-            if model == "*":
-                raise WriteAclError(f"{where}: no wildcard; name each model")
+            if model == OPEN_RULE_KEY:
+                open_rules[str(instance)] = _parse_open_rule(where, spec)
+                continue
+            if "*" in model or "?" in model or "[" in model:
+                raise WriteAclError(f"{where}: a named rule takes one exact model name")
             if not isinstance(spec, dict):
                 raise WriteAclError(f"{where} must be an object")
             unknown = sorted(
@@ -768,8 +1067,57 @@ def parse_write_acl(data: Dict[str, Any], path: Optional[str] = None) -> WriteAc
                     f"{where}.one2many", spec.get("one2many", {}), ops
                 ),
             )
+        open_rule = open_rules.get(str(instance))
+        if open_rule is not None:
+            clash = sorted(m for m in rules if _matches(m, open_rule.deny_models))
+            if clash:
+                raise WriteAclError(
+                    f"write_acl['{instance}'] names {clash} by name, but its open "
+                    "rule denies them; remove one"
+                )
         by_instance[str(instance)] = rules
-    return WriteAcl(by_instance, path)
+    return WriteAcl(by_instance, path, open_rules)
+
+
+def _patterns(where: str, raw: Any, *, required: bool) -> Tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(p, str) and p.strip() for p in raw):
+        raise WriteAclError(f"{where} must be a list of names or glob patterns")
+    if required and not raw:
+        raise WriteAclError(f"{where} must not be empty")
+    return tuple(sorted({p.strip() for p in raw}))
+
+
+def _parse_open_rule(where: str, spec: Any) -> OpenRule:
+    """Parse the ``"*"`` rule: create/write only, a non-empty deny list."""
+    if not isinstance(spec, dict):
+        raise WriteAclError(f"{where} must be an object")
+    unknown = sorted(set(spec) - {"operations", "deny_models", "deny_fields", "comment"})
+    if unknown:
+        raise WriteAclError(f"{where} has unknown keys {unknown}")
+    ops = spec.get("operations")
+    if not isinstance(ops, dict) or not ops:
+        raise WriteAclError(f"{where}.operations must be a non-empty object")
+    bad = sorted(set(ops) - OPEN_OPERATIONS)
+    if bad:
+        raise WriteAclError(
+            f"{where}.operations may name only create and write (never {bad})"
+        )
+    limits: Dict[str, int] = {}
+    for op, op_spec in ops.items():
+        if not isinstance(op_spec, dict) or set(op_spec) - {"max_records"}:
+            raise WriteAclError(
+                f"{where}.operations.{op} takes only max_records (every field but "
+                "deny_fields is writable)"
+            )
+        limit = op_spec.get("max_records")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise WriteAclError(f"{where}.operations.{op}.max_records must be a positive integer")
+        limits[op] = limit
+    return OpenRule(
+        max_records=limits,
+        deny_models=_patterns(f"{where}.deny_models", spec.get("deny_models"), required=True),
+        deny_fields=_patterns(f"{where}.deny_fields", spec.get("deny_fields", []), required=False),
+    )
 
 
 def load_write_acl() -> WriteAcl:
@@ -900,6 +1248,9 @@ def write_acl_posture() -> Dict[str, Any]:
             model: sorted(rule.operations)
             for model, rule in sorted((acl._by_instance or {})[instance].items())
         }
+        open_rule = acl._open.get(instance)
+        if open_rule is not None:
+            writable[instance][OPEN_RULE_KEY] = sorted(open_rule.max_records)
     return {
         "active": True,
         "required": truthy_env(REQUIRE_WRITE_ACL_ENV),

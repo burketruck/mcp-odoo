@@ -36,7 +36,7 @@ It is a key in the same policy file as `field_acl`
 | Situation | Result |
 |---|---|
 | No `write_acl` key | No change. Writes behave as before. |
-| `write_acl` present, instance has no entry | That instance writes nothing. No `*` wildcard, no fallback. |
+| `write_acl` present, instance has no entry | That instance writes nothing. No fallback between instances. |
 | Model not listed | Refused. |
 | Operation not listed for the model (`unlink` included) | Refused. |
 | A value key not in that operation's `fields` | Refused. Applies to every entry of a `values_list`. |
@@ -77,6 +77,43 @@ not only which fields:
 
 A create cannot set fields the operation does not list, so a state field left
 out of `fields` stays at Odoo's default (draft for `account.move`).
+
+## Open rule: every model but a deny list (test databases)
+
+One key per instance, `"*"`, opens every model the instance's named rules do
+not list, except those matching `deny_models`, for `create` and `write` only,
+every field except those matching `deny_fields`. Patterns are case-sensitive
+globs (`account.*`, `property_account_*`). It is meant for a disposable,
+neutralized test database behind a dedicated Odoo user; never for production.
+
+```json
+"write_acl": {
+  "default": {
+    "*": {
+      "operations": {"create": {"max_records": 100}, "write": {"max_records": 100}},
+      "deny_models": ["account.*", "res.users", "res.groups", "ir.rule"],
+      "deny_fields": ["standard_price", "property_account_*"]
+    }
+  }
+}
+```
+
+| Situation | Result |
+|---|---|
+| Model named by its own rule | That rule decides; the open rule does not apply. |
+| A named rule for a model the open rule denies | Startup aborts: remove one. |
+| Model matches `deny_models` | Refused. |
+| `unlink`, or any operation key but `create`/`write` | Refused at parse time; there is no way to allow it here. |
+| `fields` in an operation | Refused at parse time: every field but `deny_fields` is writable. |
+| A value key matching `deny_fields` (also inside a line command) | Refused. |
+| Any `context` key but `lang`, `tz` | Refused. |
+| An empty payload | Refused. |
+| A list value | Static: ids, or commands create (0), update (1), unlink-link (3), link (4), replace (6); never delete (2) or clear (5); a line command's values hold single values or id lists only. |
+| Live, at validate and execute (`fields_get`) | Every field must exist for the connector's user (a read-masked field does not). A one2many takes only create (0), and on a write update (1) of lines whose inverse is a touched record. Create or update through any x2many is refused when the comodel is denied; line keys must exist on the comodel, and an id list there must be a many2many. Any read error refuses. |
+
+What it does not check: values (a price of 0 is a price), and what Odoo's own
+code does on create or write (computed inverses, related fields, onchange-like
+overrides). The Odoo user's own access rights stay the boundary for those.
 
 ## Where it is checked
 

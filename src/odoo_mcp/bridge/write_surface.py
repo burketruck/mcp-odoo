@@ -11,6 +11,10 @@
   the per-user throttle, the staging content check before validate and
   execute, the binding of an approval to the user who validated it, and the
   audit line.
+* Service mode adds a fourth, read-only tool, ``health_check``, re-checks the
+  pinned Odoo URL and database on the client before every call, spends an
+  approval's owner binding on its execute, and writes the caller's connector id
+  and the record ids into the audit line.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ..audit import display_instance, display_text
 from ..odoo_client import OdooClient
-from ..server_core import mcp
+from ..server_core import READ_ONLY_TOOL, mcp
 from ..tools_write import request_secrets, safe_error_text
 from .client import BRIDGE_RPC_METHODS, BridgeMethodRefused
 from .runtime import BridgeIdentityError, BridgeRuntime, current_user
@@ -36,6 +40,11 @@ from .surface import SurfaceError, _registry, strip_non_tool_surface
 
 #: The only tools the write bridge exposes.
 WRITE_BRIDGE_TOOLS = frozenset({"preview_write", "validate_write", "execute_approved_write"})
+#: Service mode adds one read-only tool.
+SERVICE_HEALTH_TOOL = "health_check"
+SERVICE_BRIDGE_TOOLS = frozenset(WRITE_BRIDGE_TOOLS | {SERVICE_HEALTH_TOOL})
+#: Record ids written into one audit line, at most.
+MAX_AUDIT_IDS = 100
 #: Named here so a future refactor cannot drop the check by accident.
 WRITE_BRIDGE_FORBIDDEN = frozenset({"chatter_post", "execute_method", "generate_json2_payload"})
 #: RPC methods the write bridge's Odoo client may call. No unlink, ever.
@@ -99,6 +108,27 @@ def build_user_write_client(
     )
 
 
+def read_neutralized(client: Any) -> bool | None:
+    """``True`` or ``False`` as the database answers, ``None`` when unreadable or ambiguous."""
+    try:
+        rows = client.execute_method(
+            "ir.config_parameter",
+            "search_read",
+            domain=[["key", "=", NEUTRALIZED_PARAM]],
+            fields=["value"],
+        )
+    except Exception:  # noqa: BLE001 - unreadable proves nothing
+        return None
+    values = [
+        str(row.get("value") or "").strip().lower()
+        for row in rows or []
+        if isinstance(row, dict)
+    ]
+    if len(values) > 1:
+        return None
+    return len(values) == 1 and values[0] in {"true", "1"}
+
+
 def staging_content_refusal(client: Any) -> str | None:
     """Confirm by content that ``client`` reaches a neutralized (staging) database.
 
@@ -139,6 +169,33 @@ class WriteBridgeRuntime(BridgeRuntime):
     _owners_lock: threading.Lock = field(default_factory=threading.Lock)
     approval_ttl_seconds: float = 600.0
     max_bound_approvals: int = 1000
+    #: Service mode: the pinned Odoo URL (normalized) and database. ``None`` in per-user mode.
+    pinned_url: str | None = None
+    pinned_db: str | None = None
+    #: Service mode: what ``health_check`` reports about the write scope.
+    write_models: tuple[str, ...] = ()
+
+    @property
+    def service(self) -> bool:
+        return self.pinned_url is not None
+
+    def pin_refusal(self, client: Any) -> str | None:
+        """Service mode: refuse unless ``client`` targets the pinned URL and database."""
+        if not self.service:
+            return None
+        from .write_config import BridgeConfigError, normalize_odoo_url
+
+        try:
+            url = normalize_odoo_url(str(getattr(client, "url", "") or ""))
+        except BridgeConfigError:
+            url = ""
+        db = str(getattr(client, "db", "") or "")
+        if url != self.pinned_url or db != self.pinned_db:
+            return (
+                "the Odoo client does not target the pinned host and database; "
+                "the write bridge refuses"
+            )
+        return None
 
     def bind_approval(self, token: str, uid: int) -> None:
         now = time.time()
@@ -175,19 +232,23 @@ class WriteBridgeRuntime(BridgeRuntime):
 
 def restrict_write_surface(server: Any = mcp) -> list[str]:
     """Remove everything but the three write tools, then assert the surface."""
+    return _restrict(server, WRITE_BRIDGE_TOOLS)
+
+
+def _restrict(server: Any, allowed: frozenset[str]) -> list[str]:
     registry = _registry(server)
     for name in list(registry):
-        if name not in WRITE_BRIDGE_TOOLS:
+        if name not in allowed:
             del registry[name]
     final = set(registry)
     leaked = sorted(final & WRITE_BRIDGE_FORBIDDEN)
     if leaked:
         raise SurfaceError(f"forbidden tools present on the write bridge: {leaked}")
-    if final != set(WRITE_BRIDGE_TOOLS):
+    if final != set(allowed):
         raise SurfaceError(
             "write bridge tool set differs from its allowlist "
-            f"(missing {sorted(WRITE_BRIDGE_TOOLS - final)}, extra "
-            f"{sorted(final - WRITE_BRIDGE_TOOLS)}); unset ODOO_MCP_TOOLS_INCLUDE/EXCLUDE "
+            f"(missing {sorted(allowed - final)}, extra "
+            f"{sorted(final - allowed)}); unset ODOO_MCP_TOOLS_INCLUDE/EXCLUDE "
             "and plugins"
         )
     return sorted(final)
@@ -240,6 +301,10 @@ def _before(name: str, runtime: WriteBridgeRuntime, kwargs: dict[str, Any]) -> t
         return "rate_limited", _error(
             name, f"Rate limit exceeded: {runtime.config.calls_per_minute} calls per minute."
         )
+    if runtime.service:
+        refusal = runtime.pin_refusal(runtime.client_for(user))
+        if refusal is not None:
+            return "refused:instance", _error(name, refusal)
     if name == "execute_approved_write":
         token = str(_approval_of(kwargs).get("token") or "")
         owner = runtime.approval_owner(token) if token else None
@@ -320,8 +385,18 @@ def confirmation_hooks(
     return check, secrets, runtime.release_approval
 
 
-def _after(name: str, runtime: WriteBridgeRuntime, result: Any) -> str:
-    """Bind a stored approval to its validator; classify the outcome."""
+def _after(
+    name: str, runtime: WriteBridgeRuntime, result: Any, kwargs: dict[str, Any] | None = None
+) -> str:
+    """Bind a stored approval to its validator; classify the outcome.
+
+    Service mode has no confirmation card to spend an approval, so its execute
+    spends it here: one execute per validate, whatever the result.
+    """
+    if runtime.service and name == "execute_approved_write":
+        token = str(_approval_of(kwargs or {}).get("token") or "")
+        if token:
+            runtime.release_approval(token)
     if not isinstance(result, dict):
         return "ok"
     _relabel(result)
@@ -338,6 +413,46 @@ def _after(name: str, runtime: WriteBridgeRuntime, result: Any) -> str:
     return "error" if result.get("success") is False else "ok"
 
 
+def _caller() -> str | None:
+    try:
+        return current_user().client_id
+    except BridgeIdentityError:
+        return None
+
+
+def _ids(value: Any) -> list[int]:
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, int):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, int) and not isinstance(v, bool)]
+    return []
+
+
+def _service_audit_extra(name: str, kwargs: dict[str, Any], result: Any) -> dict[str, Any]:
+    """Who called (the connector's OAuth client id) and which records, for read-back.
+
+    The created ids of a create come from the execute result; the others from
+    the payload. Never values.
+    """
+    source = _approval_of(kwargs) if name == "execute_approved_write" else kwargs
+    ids = _ids(source.get("record_ids"))
+    if (
+        name == "execute_approved_write"
+        and isinstance(result, dict)
+        and result.get("success") is True
+        and str(result.get("operation") or "") == "create"
+    ):
+        ids = _ids(result.get("result"))
+    operation = source.get("operation")
+    return {
+        "client_id": _caller(),
+        "operation": operation if isinstance(operation, str) else None,
+        "record_ids": ids[:MAX_AUDIT_IDS],
+    }
+
+
 def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
     """Wrap ``tool.fn`` (idempotently) with the write bridge's per-call controls.
 
@@ -348,8 +463,16 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
     original = getattr(tool.fn, "_bridge_original", tool.fn)
     name = tool.name
 
-    def audit(started: float, uid: int | None, login: str | None, kwargs: dict[str, Any], outcome: str) -> None:
+    def audit(
+        started: float,
+        uid: int | None,
+        login: str | None,
+        kwargs: dict[str, Any],
+        outcome: str,
+        result: Any = None,
+    ) -> None:
         model, fields, records = _shape(name, kwargs)
+        extra = _service_audit_extra(name, kwargs, result) if runtime.service else None
         runtime.audit.record(
             uid=uid,
             login=login,
@@ -359,6 +482,7 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
             records=records,
             duration_ms=int((time.perf_counter() - started) * 1000),
             outcome=outcome,
+            extra=extra,
         )
 
     def identity() -> tuple[int | None, str | None]:
@@ -398,13 +522,13 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
                         result: Any = refusal
                     else:
                         result = await original(*args, **kwargs)
-                        outcome = _after(name, runtime, result)
+                        outcome = _after(name, runtime, result, kwargs)
             except BridgeIdentityError as exc:
                 outcome, result = "unauthenticated", _error(name, str(exc))
             except Exception as exc:  # noqa: BLE001 - re-raised, text scrubbed
                 audit(started, uid, login, kwargs, f"exception:{type(exc).__name__}")
                 raise sanitized(exc) from None
-            audit(started, uid, login, kwargs, outcome)
+            audit(started, uid, login, kwargs, outcome, result)
             return result
 
         async_wrapper._bridge_original = original  # type: ignore[attr-defined]
@@ -422,22 +546,76 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
                     result: Any = refusal
                 else:
                     result = original(*args, **kwargs)
-                    outcome = _after(name, runtime, result)
+                    outcome = _after(name, runtime, result, kwargs)
         except BridgeIdentityError as exc:
             outcome, result = "unauthenticated", _error(name, str(exc))
         except Exception as exc:  # noqa: BLE001 - re-raised, text scrubbed
             audit(started, uid, login, kwargs, f"exception:{type(exc).__name__}")
             raise sanitized(exc) from None
-        audit(started, uid, login, kwargs, outcome)
+        audit(started, uid, login, kwargs, outcome, result)
         return result
 
     wrapper._bridge_original = original  # type: ignore[attr-defined]
     tool.fn = wrapper
 
 
+def service_health(runtime: WriteBridgeRuntime) -> dict[str, Any]:
+    """What a caller needs to trust the service-mode bridge before writing.
+
+    Reads ``database.is_neutralized`` as the bridge's own Odoo user and checks
+    the client's pinned URL and database. ``writes`` is ``on`` only when both
+    hold and the write gates are on; nothing here writes.
+    """
+    from ..write_policy import writes_enabled
+
+    user = current_user()
+    client = runtime.client_for(user)
+    pinned = runtime.pin_refusal(client) is None
+    neutralized = read_neutralized(client) if pinned else None
+    on = bool(pinned and neutralized is True and writes_enabled())
+    return {
+        "success": True,
+        "tool": SERVICE_HEALTH_TOOL,
+        "instance": runtime.config.instance,
+        "mode": "service",
+        "writes": "on" if on else "off",
+        "confirmation": "none",
+        "is_neutralized": neutralized,
+        "pinned_host_and_db": pinned,
+        "odoo_url": runtime.pinned_url,
+        "odoo_db": runtime.pinned_db,
+        "signed_in_as": user.login,
+        "write_acl_models": list(runtime.write_models),
+    }
+
+
+def _register_service_health(runtime: WriteBridgeRuntime) -> None:
+    registry = _registry(mcp)
+    registry.pop(SERVICE_HEALTH_TOOL, None)  # the stdio server's own health_check
+
+    def health_check() -> dict[str, Any]:
+        """Report the write bridge's instance, mode, write switch and staging check."""
+        return service_health(runtime)
+
+    mcp.add_tool(
+        health_check,
+        name=SERVICE_HEALTH_TOOL,
+        description=(
+            "Report this write bridge's instance, mode, whether writes are on, and "
+            "whether the database reads as neutralized (staging). Writes nothing."
+        ),
+        annotations=READ_ONLY_TOOL,
+        structured_output=True,
+    )
+
+
 def apply_write_surface(runtime: WriteBridgeRuntime) -> list[str]:
     """Build the final write surface for ``runtime``; returns tool names."""
-    names = restrict_write_surface(mcp)
+    if runtime.service:
+        _register_service_health(runtime)
+        names = _restrict(mcp, SERVICE_BRIDGE_TOOLS)
+    else:
+        names = restrict_write_surface(mcp)
     strip_non_tool_surface()
     for tool in _registry(mcp).values():
         wrap_write_tool(tool, runtime)
@@ -446,6 +624,8 @@ def apply_write_surface(runtime: WriteBridgeRuntime) -> list[str]:
 
 __all__ = [
     "CONTENT_CHECKED_TOOLS",
+    "SERVICE_BRIDGE_TOOLS",
+    "SERVICE_HEALTH_TOOL",
     "WRITE_BRIDGE_FORBIDDEN",
     "WRITE_BRIDGE_RPC_METHODS",
     "WRITE_BRIDGE_TOOLS",
@@ -454,7 +634,9 @@ __all__ = [
     "apply_write_surface",
     "build_user_write_client",
     "confirmation_hooks",
+    "read_neutralized",
     "restrict_write_surface",
+    "service_health",
     "staging_content_refusal",
     "wrap_write_tool",
 ]

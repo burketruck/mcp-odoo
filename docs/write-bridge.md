@@ -161,6 +161,29 @@ or `timed_out`, plus the client's name, version and declared posture and
 Rows, tool answers and refusals name the instance `staging`; the approval's own
 `instance` field is part of its token and stays as issued.
 
+## Service mode (a disposable test database)
+
+`ODOO_MCP_WRITE_BRIDGE_MODE=service` is a second shape for a database that is a
+neutralized test copy, where agents may write without a person approving each
+change. Everything above holds except where this section says otherwise.
+
+| | Service mode |
+|---|---|
+| Odoo identity | The bridge's own user. Its API key is read once from a systemd credential (`LoadCredential=`, `$CREDENTIALS_DIRECTORY/<name>`, default `odoo-service-key`), never from the environment. Create that user only in the test database, so its key authenticates nowhere else. |
+| Pins | `ODOO_URL`/`ODOO_DB` must equal `ODOO_MCP_WRITE_BRIDGE_REQUIRED_URL` (https) / `..._REQUIRED_DB` at startup; the client is checked against the pins again before every call. |
+| Startup | The pinned database must read `database.is_neutralized` = true to the bridge's user, or the process does not start. The user therefore needs read access to that one parameter (for example a group with read on `ir.config_parameter` and a record rule limited to that key). |
+| Every validate and execute | The neutralized check again, as today. |
+| Confirmation | None. `ODOO_MCP_ELICIT_WRITES` must be unset or `0`. An approval still comes only from `validate_write` and is spent by its execute, whatever the result. |
+| Sign-in | The connector signs in with exactly the bridge's login and API key, compared before anything reaches Odoo. A token whose key no longer equals the file's stops working. Sign-in life `ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS`, default 720, at most 2160 (90 days). |
+| Tools | The three write tools plus a read-only `health_check`: instance, mode, `writes` on/off, `confirmation: none`, `is_neutralized`, whether the client matches the pins, and the write_acl models. |
+| Audit | Bridge audit lines also carry `client_id` (the OAuth client that called), `operation` and `record_ids` (created ids for a create; at most 100). |
+| Variables refused in per-user mode | `ODOO_MCP_WRITE_BRIDGE_REQUIRED_URL`, `..._REQUIRED_DB`, `..._SERVICE_LOGIN`, `..._SERVICE_KEY_CREDENTIAL`. |
+
+Stopping it: revoke or archive the Odoo user (every call then fails closed),
+stop the unit, remove its public route. Rebuilding the test database from a
+production copy removes the user and its key, so the bridge refuses until both
+are made again.
+
 ## What it does not do
 
 - It does not read the deployment's tier rules. `write_acl` is the only scope

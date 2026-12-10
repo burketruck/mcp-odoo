@@ -86,6 +86,7 @@ class AuditLog:
         duration_ms: int,
         outcome: str,
         mask: str = "instance",
+        extra: dict[str, Any] | None = None,
     ) -> None:
         entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -100,6 +101,9 @@ class AuditLog:
             "outcome": outcome,
             "mask": mask,
         }
+        if extra:
+            # Added keys only; the fixed keys above always win.
+            entry = {**{k: v for k, v in extra.items() if k not in entry}, **entry}
         line = json.dumps(entry, sort_keys=True, default=str)
         try:
             with self._lock:
