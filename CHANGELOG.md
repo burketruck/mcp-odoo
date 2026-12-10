@@ -11,6 +11,24 @@ All notable changes to this project will be documented in this file.
   hard-coded read-only tool allowlist, a read-only client guard, per-user
   throttling and a JSONL audit trail. See [docs/bridge.md](docs/bridge.md).
   Adds `cryptography` as a direct dependency.
+- **`odoo-mcp-write-bridge` service mode** (`ODOO_MCP_WRITE_BRIDGE_MODE=service`)
+  for a neutralized test database: the bridge's own Odoo user (key from a
+  systemd credential), URL and database pinned and re-checked per call, the
+  neutralized check at startup and before each validate and execute, no
+  per-write confirmation, a read-only `health_check`, and audit lines with the
+  caller's client id and record ids. See [docs/write-bridge.md](docs/write-bridge.md).
+- **`write_acl` open rule** (`"*"`): every model and field except a deny list,
+  create and write only, never unlink, relational values checked against live
+  field types. Field patterns may be model-qualified (`model:field`), and
+  `deny_write_fields` denies a field on write only. Open-rule writes run with
+  mail tracking, follower subscription and assignment notices off. Related
+  fields are followed to where they write (as a write when a create points
+  the path at an existing record); computed unstored fields are refused
+  unless `allow_unstored_fields` names them; line creates and updates count
+  toward `max_records`; a many2many update in place is refused. See
+  [docs/write-acl.md](docs/write-acl.md).
+- **Service-mode audit before the write**: an execute logs an `intent` line
+  first and is not sent to Odoo when the line cannot be written.
 
 ### Security
 

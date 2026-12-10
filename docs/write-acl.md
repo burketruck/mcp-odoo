@@ -36,7 +36,7 @@ It is a key in the same policy file as `field_acl`
 | Situation | Result |
 |---|---|
 | No `write_acl` key | No change. Writes behave as before. |
-| `write_acl` present, instance has no entry | That instance writes nothing. No `*` wildcard, no fallback. |
+| `write_acl` present, instance has no entry | That instance writes nothing. No fallback between instances. |
 | Model not listed | Refused. |
 | Operation not listed for the model (`unlink` included) | Refused. |
 | A value key not in that operation's `fields` | Refused. Applies to every entry of a `values_list`. |
@@ -77,6 +77,54 @@ not only which fields:
 
 A create cannot set fields the operation does not list, so a state field left
 out of `fields` stays at Odoo's default (draft for `account.move`).
+
+## Open rule: every model but a deny list (test databases)
+
+One key per instance, `"*"`, opens every model the instance's named rules do
+not list, except those matching `deny_models`, for `create` and `write` only,
+every field except those matching `deny_fields`. Patterns are case-sensitive
+globs (`account.*`, `property_account_*`); a field pattern may name its
+models as `model_glob:field_glob` (`product.*:is_storable`). It is meant for a disposable,
+neutralized test database behind a dedicated Odoo user; never for production.
+
+Every create and write the open rule governs runs with `tracking_disable`,
+`mail_notrack`, `mail_create_nolog`, `mail_create_nosubscribe` and
+`mail_auto_subscribe_no_notify` set by the server: no tracking message, no
+creation log, no follower added, no assignment notice. A caller still cannot
+put any of these keys in its own payload.
+
+```json
+"write_acl": {
+  "default": {
+    "*": {
+      "operations": {"create": {"max_records": 100}, "write": {"max_records": 100}},
+      "deny_models": ["account.*", "res.users", "res.groups", "ir.rule"],
+      "deny_fields": ["standard_price", "property_account_*"],
+      "deny_write_fields": ["product.template:categ_id"],
+      "allow_unstored_fields": []
+    }
+  }
+}
+```
+
+| Situation | Result |
+|---|---|
+| Model named by its own rule | That rule decides; the open rule does not apply. |
+| A named rule for a model the open rule denies | Startup aborts: remove one. |
+| Model matches `deny_models` | Refused. |
+| `unlink`, or any operation key but `create`/`write` | Refused at parse time; there is no way to allow it here. |
+| `fields` in an operation | Refused at parse time: every field but `deny_fields` is writable. |
+| A value key matching `deny_fields` (also inside a line command) | Refused. |
+| Any `context` key but `lang`, `tz` | Refused. |
+| An empty payload | Refused. |
+| A list value | Static: ids, or commands create (0), update (1), unlink-link (3), link (4), replace (6); never delete (2) or clear (5); a line command's values hold single values or id lists only. |
+| Line creates (0) and updates (1) | Count toward `max_records` with the top-level records. |
+| Live, at validate and execute (`fields_get` with `type`, `relation`, `relation_field`, `store`, `related`, `readonly`) | Every field must exist for the connector's user (a read-masked field does not) and the metadata must say whether it is stored. A related field (delegated `_inherits` fields are related fields) is followed to the end of its path: every hop's comodel must not be denied, and the last field is checked again on its model (as a write when a create also sets the path's first hop: a new variant of an existing template writes that template). A computed field that is neither stored nor related (its inverse runs business code on other records) is refused unless `allow_unstored_fields` names it. A one2many takes only create (0), and on a write update (1) of lines whose inverse is a touched record. A many2many takes links, replace and create (0), never update (1) of a shared record in place. Create or update through any x2many is refused when the comodel is denied or has its own named rule; line fields get the same checks on the comodel, and an id list there must be a many2many. Any read error refuses. |
+
+What it does not check: values (a price of 0 is a price), what Odoo's own
+`create` and `write` overrides do on an allowed model, and the parent record an
+`_inherits` model creates from defaults (deny the child model when its parent
+is denied). The Odoo user's own access rights stay the boundary for those.
 
 ## Where it is checked
 
