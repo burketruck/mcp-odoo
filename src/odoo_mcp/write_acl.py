@@ -220,6 +220,9 @@ class OpenRule:
     deny_fields: Tuple[str, ...]
     #: Denied on write (and line update) only; a create may set them.
     deny_write_fields: Tuple[str, ...] = ()
+    #: Computed, unstored fields (whose inverse runs business code) the rule
+    #: still lets a payload set. Empty by default: every such field is refused.
+    allow_unstored_fields: Tuple[str, ...] = ()
 
     def covers(self, model: str) -> bool:
         return not _matches(model, self.deny_models)
@@ -395,10 +398,20 @@ class WriteAcl:
             count = len(list(record_ids or []))
         else:
             count = len(values_list) if values_list is not None else 1
-        if count > limit:
+        # Line creates (0) and updates (1) write records too: they count.
+        nested = sum(
+            1
+            for entry in entries
+            for value in entry.values()
+            if isinstance(value, (list, tuple))
+            for item in value
+            if isinstance(item, (list, tuple)) and item and item[0] in (0, 1)
+        )
+        if count + nested > limit:
             return (
-                f"write_acl ({self.path}): {count} records exceeds the "
-                f"{limit}-record limit for {op} on {model}; split the batch."
+                f"write_acl ({self.path}): {count} records and {nested} line "
+                f"creates or updates exceed the {limit}-record limit for {op} on "
+                f"{model}; split the batch."
             )
         if not entries:
             return f"write_acl ({self.path}): a {op} on {model} must carry values."
@@ -652,8 +665,10 @@ def _check_record_scope(
     return None
 
 
-_FIELDS_GET_ATTRIBUTES = ["type", "relation", "relation_field"]
+_FIELDS_GET_ATTRIBUTES = ["type", "relation", "relation_field", "store", "related", "readonly"]
 _X2MANY = ("one2many", "many2many")
+#: How many hops a related path may take before the check gives up (refuses).
+_MAX_RELATED_HOPS = 6
 
 
 def _fields_of(odoo: Any, model: str) -> Dict[str, Any]:
@@ -663,9 +678,85 @@ def _fields_of(odoo: Any, model: str) -> Dict[str, Any]:
     return fields
 
 
+def _related_path(meta: Dict[str, Any]) -> List[str]:
+    related = meta.get("related")
+    if not related:
+        return []
+    if isinstance(related, str):
+        return [part for part in related.split(".") if part]
+    if isinstance(related, (list, tuple)) and all(isinstance(p, str) for p in related):
+        return [str(p) for p in related]
+    raise ValueError("related path has an unexpected shape")
+
+
+class _FieldCache:
+    def __init__(self, odoo: Any) -> None:
+        self.odoo = odoo
+        self.models: Dict[str, Dict[str, Any]] = {}
+
+    def __call__(self, model: str) -> Dict[str, Any]:
+        if model not in self.models:
+            self.models[model] = _fields_of(self.odoo, model)
+        return self.models[model]
+
+
+def _open_field_refusal(
+    acl: WriteAcl,
+    rule: OpenRule,
+    fields_of: _FieldCache,
+    model: str,
+    name: str,
+    op: str,
+    depth: int = 0,
+) -> Optional[str]:
+    """Where does a write to ``model.name`` really land? Refuse if denied or unknown.
+
+    A related field (delegated ``_inherits`` fields are related fields) writes
+    to the end of its path: every hop's comodel must be allowed, and the last
+    field is checked again on its own model. A computed field that is neither
+    stored nor related runs its inverse, which is business code on other
+    models: refused unless the rule names it in ``allow_unstored_fields``.
+    Metadata without ``store`` refuses (the server cannot tell).
+    """
+    where = f"write_acl ({acl.path})"
+    if depth > _MAX_RELATED_HOPS:
+        return f"{where}: {model}.{name} is related through too many hops; refusing."
+    if rule.denies_field(model, name, op):
+        return f"{where}: {model}.{name} is denied with this connector (Tier 3 / deny list)."
+    meta = fields_of(model).get(name)
+    if not isinstance(meta, dict):
+        return f"{where}: {model} has no field {name} this connector can write."
+    if not isinstance(meta.get("store"), bool) or "type" not in meta:
+        return (
+            f"{where}: field metadata for {model}.{name} does not say whether it is "
+            "stored; refusing."
+        )
+    path = _related_path(meta)
+    if path:
+        current = model
+        for hop in path[:-1]:
+            hop_meta = fields_of(current).get(hop)
+            if not isinstance(hop_meta, dict) or not hop_meta.get("relation"):
+                return f"{where}: {model}.{name} is related through {current}.{hop}, which cannot be followed; refusing."
+            current = str(hop_meta["relation"])
+            if _matches(current, rule.deny_models):
+                return (
+                    f"{where}: {model}.{name} is related to {current}, which is "
+                    "denied with this connector (Tier 3 / deny list)."
+                )
+        return _open_field_refusal(acl, rule, fields_of, current, path[-1], op, depth + 1)
+    if not meta["store"] and not _field_matches(model, name, rule.allow_unstored_fields):
+        return (
+            f"{where}: {model}.{name} is computed and not stored; writing it runs "
+            "Odoo's inverse code on other records, which this connector does not allow."
+        )
+    return None
+
+
 def _check_open_live(
     acl: WriteAcl,
     odoo: Any,
+    instance: str,
     model: str,
     op: str,
     rule: OpenRule,
@@ -673,66 +764,68 @@ def _check_open_live(
     record_ids: Optional[Iterable[Any]],
     values_list: Optional[List[Dict[str, Any]]],
 ) -> Optional[str]:
-    """Check an open-rule payload against live field types. Fails closed.
+    """Check an open-rule payload against live field metadata. Fails closed.
 
-    Every field must exist (a field the read mask hides does not). A one2many
-    takes only create (0) and, on a write, update (1) of lines that belong to
-    the touched records, on a comodel that is not denied. A many2many may link
-    and unlink freely, but create or update only on a comodel that is not
-    denied. Line values are checked against the comodel's own fields: no
-    denied or unknown field, and an x2many there takes existing ids on a
-    many2many only.
+    Every field must exist (a field the read mask hides does not) and land
+    where the rule allows (see :func:`_open_field_refusal`). A one2many takes
+    only create (0) and, on a write, update (1) of lines that belong to the
+    touched records. A many2many may link and unlink, and create (0), but
+    never update (1) a record in place. Line commands may not reach a denied
+    comodel, nor a comodel that has its own named rule (it would bypass that
+    rule's field list). Line values get the same field checks on the comodel.
     """
     entries: List[Dict[str, Any]] = [values] if values else []
     entries += [e for e in values_list or [] if isinstance(e, dict)]
     ids = sorted({int(r) for r in record_ids or []})
+    where = f"write_acl ({acl.path})"
     try:
-        fields = _fields_of(odoo, model)
-        comodel_fields: Dict[str, Dict[str, Any]] = {}
+        fields_of = _FieldCache(odoo)
+        fields = fields_of(model)
         for entry in entries:
             for name, value in sorted(entry.items(), key=lambda kv: str(kv[0])):
-                meta = fields.get(name)
-                if not isinstance(meta, dict):
-                    return (
-                        f"write_acl ({acl.path}): {model} has no field {name} this "
-                        "connector can write."
-                    )
+                refusal = _open_field_refusal(acl, rule, fields_of, model, str(name), op)
+                if refusal is not None:
+                    return refusal
+                meta = fields[name]
                 ftype = meta.get("type")
                 if ftype not in _X2MANY:
                     if isinstance(value, (list, tuple)) and ftype != "many2one":
-                        return (
-                            f"write_acl ({acl.path}): {model}.{name} is not a "
-                            "relational list field."
-                        )
+                        return f"{where}: {model}.{name} is not a relational list field."
                     if ftype == "many2one" and isinstance(value, (list, tuple)):
-                        return f"write_acl ({acl.path}): {model}.{name} takes one id."
+                        return f"{where}: {model}.{name} takes one id."
                     continue
                 comodel = str(meta.get("relation") or "")
+                commands = list(value) if isinstance(value, (list, tuple)) else []
                 writes_comodel = any(
-                    isinstance(c, (list, tuple)) and c and c[0] in (0, 1)
-                    for c in (value if isinstance(value, (list, tuple)) else [])
+                    isinstance(c, (list, tuple)) and c and c[0] in (0, 1) for c in commands
                 )
+                if ftype == "many2many" and any(
+                    isinstance(c, (list, tuple)) and c and c[0] == 1 for c in commands
+                ):
+                    return (
+                        f"{where}: {model}.{name} is a many2many: update (1) would "
+                        "change a shared record in place; not with this connector."
+                    )
                 if ftype == "one2many":
                     if not isinstance(value, (list, tuple)) or not all(
                         isinstance(c, (list, tuple)) and c and c[0] in (0, 1) for c in value
                     ):
                         return (
-                            f"write_acl ({acl.path}): {model}.{name} is a one2many: "
-                            "only create (0) and update (1) line commands with this "
-                            "connector."
+                            f"{where}: {model}.{name} is a one2many: only create (0) "
+                            "and update (1) line commands with this connector."
                         )
                     if any(c[0] == 1 for c in value):
                         if op != "write" or not ids:
                             return (
-                                f"write_acl ({acl.path}): {model}.{name} update (1) "
-                                "is allowed only on a write of named records."
+                                f"{where}: {model}.{name} update (1) is allowed only "
+                                "on a write of named records."
                             )
                         inverse = str(meta.get("relation_field") or "")
                         line_ids = sorted({int(c[1]) for c in value if c[0] == 1})
                         if not inverse:
                             return (
-                                f"write_acl ({acl.path}): {model}.{name} has no "
-                                "inverse field to check line owners; refusing."
+                                f"{where}: {model}.{name} has no inverse field to "
+                                "check line owners; refusing."
                             )
                         lines = odoo.execute_method(
                             comodel, "read", line_ids, [inverse],
@@ -741,46 +834,42 @@ def _check_open_live(
                         owners = {_id_of(row.get(inverse)) for row in lines or []}
                         if len(lines or []) != len(line_ids) or not owners <= set(ids):
                             return (
-                                f"write_acl ({acl.path}): {model}.{name} updates lines "
-                                f"that do not belong to the {model} records named."
+                                f"{where}: {model}.{name} updates lines that do not "
+                                f"belong to the {model} records named."
                             )
-                if writes_comodel:
-                    if _matches(comodel, rule.deny_models):
-                        return (
-                            f"write_acl ({acl.path}): {model}.{name} would create or "
-                            f"change {comodel} records, which are denied with this "
-                            "connector (Tier 3 / deny list)."
+                if not writes_comodel:
+                    continue
+                if _matches(comodel, rule.deny_models):
+                    return (
+                        f"{where}: {model}.{name} would create or change {comodel} "
+                        "records, which are denied with this connector (Tier 3 / deny list)."
+                    )
+                if acl.rule(instance, comodel) is not None:
+                    return (
+                        f"{where}: {model}.{name} would create or change {comodel} "
+                        "records, which have their own write rule; write them directly."
+                    )
+                sub_fields = fields_of(comodel)
+                for command in commands:
+                    if not (isinstance(command, (list, tuple)) and command[0] in (0, 1)):
+                        continue
+                    line_op = "create" if command[0] == 0 else "write"
+                    for key, sub in sorted(command[2].items(), key=lambda kv: str(kv[0])):
+                        refusal = _open_field_refusal(
+                            acl, rule, fields_of, comodel, str(key), line_op
                         )
-                    if comodel not in comodel_fields:
-                        comodel_fields[comodel] = _fields_of(odoo, comodel)
-                    sub_fields = comodel_fields[comodel]
-                    for command in value:
-                        if not (isinstance(command, (list, tuple)) and command[0] in (0, 1)):
-                            continue
-                        line_op = "create" if command[0] == 0 else "write"
-                        for key, sub in sorted(command[2].items(), key=lambda kv: str(kv[0])):
-                            if rule.denies_field(comodel, str(key), line_op):
-                                return (
-                                    f"write_acl ({acl.path}): line field {key} on "
-                                    f"{comodel} is denied with this connector."
-                                )
-                            sub_meta = sub_fields.get(key)
-                            if not isinstance(sub_meta, dict):
-                                return (
-                                    f"write_acl ({acl.path}): {comodel} has no field "
-                                    f"{key} this connector can write."
-                                )
-                            if isinstance(sub, (list, tuple)):
-                                if sub_meta.get("type") != "many2many":
-                                    return (
-                                        f"write_acl ({acl.path}): {comodel}.{key} inside "
-                                        "a line command takes existing ids on a "
-                                        "many2many only."
-                                    )
+                        if refusal is not None:
+                            return refusal
+                        sub_meta = sub_fields[key]
+                        if isinstance(sub, (list, tuple)) and sub_meta.get("type") != "many2many":
+                            return (
+                                f"{where}: {comodel}.{key} inside a line command takes "
+                                "existing ids on a many2many only."
+                            )
     except Exception as exc:  # fail closed on any read error
         return (
-            f"write_acl ({acl.path}): the write on {model} could not be checked "
-            f"against live field types ({type(exc).__name__}); refusing the write."
+            f"{where}: the write on {model} could not be checked against live field "
+            f"metadata ({type(exc).__name__}); refusing the write."
         )
     return None
 
@@ -821,7 +910,7 @@ def check_guards(
         if open_rule is None:
             return None
         return _check_open_live(
-            acl, odoo, model, str(operation or "").strip().lower(), open_rule,
+            acl, odoo, instance, model, str(operation or "").strip().lower(), open_rule,
             values, record_ids, values_list,
         )
     op = str(operation or "").strip().lower()
@@ -1137,7 +1226,15 @@ def _parse_open_rule(where: str, spec: Any) -> OpenRule:
     if not isinstance(spec, dict):
         raise WriteAclError(f"{where} must be an object")
     unknown = sorted(
-        set(spec) - {"operations", "deny_models", "deny_fields", "deny_write_fields", "comment"}
+        set(spec)
+        - {
+            "operations",
+            "deny_models",
+            "deny_fields",
+            "deny_write_fields",
+            "allow_unstored_fields",
+            "comment",
+        }
     )
     if unknown:
         raise WriteAclError(f"{where} has unknown keys {unknown}")
@@ -1166,6 +1263,9 @@ def _parse_open_rule(where: str, spec: Any) -> OpenRule:
         deny_fields=_patterns(f"{where}.deny_fields", spec.get("deny_fields", []), required=False),
         deny_write_fields=_patterns(
             f"{where}.deny_write_fields", spec.get("deny_write_fields", []), required=False
+        ),
+        allow_unstored_fields=_patterns(
+            f"{where}.allow_unstored_fields", spec.get("allow_unstored_fields", []), required=False
         ),
     )
 

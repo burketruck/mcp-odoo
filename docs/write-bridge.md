@@ -176,7 +176,7 @@ change. Everything above holds except where this section says otherwise.
 | Confirmation | None. `ODOO_MCP_ELICIT_WRITES` must be unset or `0`. An approval still comes only from `validate_write` and is spent by its execute, whatever the result. |
 | Sign-in | The connector signs in with exactly the bridge's login and API key, compared before anything reaches Odoo. A token whose key no longer equals the file's stops working. Sign-in life `ODOO_MCP_WRITE_BRIDGE_REFRESH_HOURS`, default 720, at most 2160 (90 days). |
 | Tools | The three write tools plus a read-only `health_check`: instance, mode, `writes` on/off, `confirmation: none`, `is_neutralized`, whether the client matches the pins, and the write_acl models. |
-| Audit | Bridge audit lines also carry `client_id` (the OAuth client that called), `operation` and `record_ids` (created ids for a create; at most 100). |
+| Audit | Bridge audit lines also carry `client_id` (the OAuth client that called), `operation` and `record_ids` (created ids for a create; at most 100). An execute writes an `intent` line before the write reaches Odoo; if that line cannot be written, the write is not sent. Field names include those set inside line commands (`order_line.name`). |
 | Variables refused in per-user mode | `ODOO_MCP_WRITE_BRIDGE_REQUIRED_URL`, `..._REQUIRED_DB`, `..._SERVICE_LOGIN`, `..._SERVICE_KEY_CREDENTIAL`. |
 
 Stopping it: revoke or archive the Odoo user (every call then fails closed),

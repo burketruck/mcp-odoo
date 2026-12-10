@@ -21,8 +21,13 @@ All notable changes to this project will be documented in this file.
   create and write only, never unlink, relational values checked against live
   field types. Field patterns may be model-qualified (`model:field`), and
   `deny_write_fields` denies a field on write only. Open-rule writes run with
-  mail tracking, follower subscription and assignment notices off. See
+  mail tracking, follower subscription and assignment notices off. Related
+  fields are followed to where they write; computed unstored fields are refused
+  unless `allow_unstored_fields` names them; line creates and updates count
+  toward `max_records`; a many2many update in place is refused. See
   [docs/write-acl.md](docs/write-acl.md).
+- **Service-mode audit before the write**: an execute logs an `intent` line
+  first and is not sent to Odoo when the line cannot be written.
 
 ### Security
 

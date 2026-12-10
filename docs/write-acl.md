@@ -100,7 +100,8 @@ put any of these keys in its own payload.
       "operations": {"create": {"max_records": 100}, "write": {"max_records": 100}},
       "deny_models": ["account.*", "res.users", "res.groups", "ir.rule"],
       "deny_fields": ["standard_price", "property_account_*"],
-      "deny_write_fields": ["product.template:categ_id"]
+      "deny_write_fields": ["product.template:categ_id"],
+      "allow_unstored_fields": []
     }
   }
 }
@@ -117,11 +118,13 @@ put any of these keys in its own payload.
 | Any `context` key but `lang`, `tz` | Refused. |
 | An empty payload | Refused. |
 | A list value | Static: ids, or commands create (0), update (1), unlink-link (3), link (4), replace (6); never delete (2) or clear (5); a line command's values hold single values or id lists only. |
-| Live, at validate and execute (`fields_get`) | Every field must exist for the connector's user (a read-masked field does not). A one2many takes only create (0), and on a write update (1) of lines whose inverse is a touched record. Create or update through any x2many is refused when the comodel is denied; line keys must exist on the comodel, and an id list there must be a many2many. Any read error refuses. |
+| Line creates (0) and updates (1) | Count toward `max_records` with the top-level records. |
+| Live, at validate and execute (`fields_get` with `type`, `relation`, `relation_field`, `store`, `related`, `readonly`) | Every field must exist for the connector's user (a read-masked field does not) and the metadata must say whether it is stored. A related field (delegated `_inherits` fields are related fields) is followed to the end of its path: every hop's comodel must not be denied, and the last field is checked again on its model. A computed field that is neither stored nor related (its inverse runs business code on other records) is refused unless `allow_unstored_fields` names it. A one2many takes only create (0), and on a write update (1) of lines whose inverse is a touched record. A many2many takes links, replace and create (0), never update (1) of a shared record in place. Create or update through any x2many is refused when the comodel is denied or has its own named rule; line fields get the same checks on the comodel, and an id list there must be a many2many. Any read error refuses. |
 
-What it does not check: values (a price of 0 is a price), and what Odoo's own
-code does on create or write (computed inverses, related fields, onchange-like
-overrides). The Odoo user's own access rights stay the boundary for those.
+What it does not check: values (a price of 0 is a price), what Odoo's own
+`create` and `write` overrides do on an allowed model, and the parent record an
+`_inherits` model creates from defaults (deny the child model when its parent
+is denied). The Odoo user's own access rights stay the boundary for those.
 
 ## Where it is checked
 

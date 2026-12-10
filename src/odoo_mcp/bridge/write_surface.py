@@ -35,7 +35,7 @@ from ..odoo_client import OdooClient
 from ..server_core import READ_ONLY_TOOL, mcp
 from ..tools_write import request_secrets, safe_error_text
 from .client import BRIDGE_RPC_METHODS, BridgeMethodRefused
-from .runtime import BridgeIdentityError, BridgeRuntime, current_user
+from .runtime import BridgeAuditError, BridgeIdentityError, BridgeRuntime, current_user
 from .surface import SurfaceError, _registry, strip_non_tool_surface
 
 #: The only tools the write bridge exposes.
@@ -274,13 +274,17 @@ def _shape(name: str, kwargs: dict[str, Any]) -> tuple[str | None, list[str], in
     model = source.get("model")
     names: set[str] = set()
     values = source.get("values")
-    if isinstance(values, dict):
-        names.update(str(k)[:80] for k in values)
     values_list = source.get("values_list")
+    entries = [values] if isinstance(values, dict) else []
     if isinstance(values_list, list):
-        for entry in values_list:
-            if isinstance(entry, dict):
-                names.update(str(k)[:80] for k in entry)
+        entries += [entry for entry in values_list if isinstance(entry, dict)]
+    for entry in entries:
+        for key, value in entry.items():
+            names.add(str(key)[:80])
+            # Fields set inside line commands, as ``line_field.sub_field``.
+            for item in value if isinstance(value, list) else []:
+                if isinstance(item, list) and len(item) == 3 and isinstance(item[2], dict):
+                    names.update(f"{key}.{sub}"[:80] for sub in item[2])
     record_ids = source.get("record_ids")
     if isinstance(record_ids, list) and record_ids:
         count: int | None = len(record_ids)
@@ -485,6 +489,22 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
             extra=extra,
         )
 
+    def intent_refusal(started: float, uid: int | None, login: str | None, kwargs: dict[str, Any]) -> Any:
+        """Service mode: the audit line goes down BEFORE the write reaches Odoo.
+
+        The log is the only record of what a cloud caller wrote. If the line
+        cannot be written, the write is not sent.
+        """
+        if not (runtime.service and name == "execute_approved_write"):
+            return None
+        try:
+            audit(started, uid, login, kwargs, "intent")
+        except BridgeAuditError:
+            return _error(
+                name, "the bridge cannot write its audit log, so the write was not sent to Odoo"
+            )
+        return None
+
     def identity() -> tuple[int | None, str | None]:
         try:
             user = current_user()
@@ -518,6 +538,10 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
             try:
                 with request_secrets(*secrets_in_hand()):
                     outcome, refusal = _before(name, runtime, kwargs)
+                    if refusal is None:
+                        refusal = intent_refusal(started, uid, login, kwargs)
+                        if refusal is not None:
+                            return refusal
                     if refusal is not None:
                         result: Any = refusal
                     else:
@@ -542,6 +566,10 @@ def wrap_write_tool(tool: Any, runtime: WriteBridgeRuntime) -> None:
         try:
             with request_secrets(*secrets_in_hand()):
                 outcome, refusal = _before(name, runtime, kwargs)
+                if refusal is None:
+                    refusal = intent_refusal(started, uid, login, kwargs)
+                    if refusal is not None:
+                        return refusal
                 if refusal is not None:
                     result: Any = refusal
                 else:

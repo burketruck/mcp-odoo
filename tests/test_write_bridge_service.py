@@ -81,7 +81,7 @@ class FakeServiceOdoo(FakeStagingOdoo):
     def execute_method(self, model, method, *args, **kwargs):
         if method == "fields_get":
             self.state.rpcs.append((model, method, args, kwargs))
-            return dict(self.FIELDS)
+            return {name: {"store": True, **meta} for name, meta in self.FIELDS.items()}
         return super().execute_method(model, method, *args, **kwargs)
 
 
@@ -429,3 +429,38 @@ def test_the_caller_still_cannot_set_the_quiet_keys(tmp_path, monkeypatch, resto
         assert w.state.mutations() == []
     finally:
         w.build.undo()
+
+
+def test_execute_writes_an_intent_line_before_the_odoo_call(world):
+    approval = validated(world, record_ids=(4,))
+    assert execute(world, approval)["success"] is True
+    rows = [r for r in world.bridge_audit() if r["tool"] == "execute_approved_write"]
+    assert [r["outcome"] for r in rows[-2:]] == ["intent", "ok"]
+    assert rows[-2]["record_ids"] == [4] and rows[-2]["client_id"] == "c"
+
+
+def test_execute_is_refused_when_the_intent_line_cannot_be_written(world, monkeypatch):
+    from odoo_mcp.bridge.runtime import BridgeAuditError
+
+    approval = validated(world)
+    real = world.build.runtime.audit.record
+
+    def failing(**kwargs):
+        if kwargs.get("outcome") == "intent":
+            raise BridgeAuditError("disk full")
+        return real(**kwargs)
+
+    monkeypatch.setattr(world.build.runtime.audit, "record", failing)
+    result = execute(world, approval)
+    assert result["success"] is False and "audit log" in result["error"]
+    assert world.state.mutations() == []
+
+
+def test_audit_names_fields_set_inside_line_commands():
+    from odoo_mcp.bridge.write_surface import _shape
+
+    model, fields, count = _shape(
+        "preview_write",
+        {"model": "sale.order", "values": {"note": "x", "order_line": [[0, 0, {"name": "a", "price_unit": 1}]]}, "record_ids": [1]},
+    )
+    assert fields == ["note", "order_line", "order_line.name", "order_line.price_unit"]
