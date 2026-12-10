@@ -708,8 +708,13 @@ def _open_field_refusal(
     name: str,
     op: str,
     depth: int = 0,
+    entry: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Where does a write to ``model.name`` really land? Refuse if denied or unknown.
+
+    ``entry`` is the payload (or line) the field sits in. On a create that also
+    sets the path's first hop to an existing record, the related field writes
+    that existing record, so its end is checked as a write.
 
     A related field (delegated ``_inherits`` fields are related fields) writes
     to the end of its path: every hop's comodel must be allowed, and the last
@@ -744,7 +749,10 @@ def _open_field_refusal(
                     f"{where}: {model}.{name} is related to {current}, which is "
                     "denied with this connector (Tier 3 / deny list)."
                 )
-        return _open_field_refusal(acl, rule, fields_of, current, path[-1], op, depth + 1)
+        end_op = op
+        if op == "create" and entry is not None and entry.get(path[0]):
+            end_op = "write"
+        return _open_field_refusal(acl, rule, fields_of, current, path[-1], end_op, depth + 1)
     if not meta["store"] and not _field_matches(model, name, rule.allow_unstored_fields):
         return (
             f"{where}: {model}.{name} is computed and not stored; writing it runs "
@@ -783,7 +791,9 @@ def _check_open_live(
         fields = fields_of(model)
         for entry in entries:
             for name, value in sorted(entry.items(), key=lambda kv: str(kv[0])):
-                refusal = _open_field_refusal(acl, rule, fields_of, model, str(name), op)
+                refusal = _open_field_refusal(
+                    acl, rule, fields_of, model, str(name), op, entry=entry
+                )
                 if refusal is not None:
                     return refusal
                 meta = fields[name]
@@ -856,7 +866,7 @@ def _check_open_live(
                     line_op = "create" if command[0] == 0 else "write"
                     for key, sub in sorted(command[2].items(), key=lambda kv: str(kv[0])):
                         refusal = _open_field_refusal(
-                            acl, rule, fields_of, comodel, str(key), line_op
+                            acl, rule, fields_of, comodel, str(key), line_op, entry=command[2]
                         )
                         if refusal is not None:
                             return refusal

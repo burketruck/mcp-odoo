@@ -22,7 +22,8 @@ All notable changes to this project will be documented in this file.
   field types. Field patterns may be model-qualified (`model:field`), and
   `deny_write_fields` denies a field on write only. Open-rule writes run with
   mail tracking, follower subscription and assignment notices off. Related
-  fields are followed to where they write; computed unstored fields are refused
+  fields are followed to where they write (as a write when a create points
+  the path at an existing record); computed unstored fields are refused
   unless `allow_unstored_fields` names them; line creates and updates count
   toward `max_records`; a many2many update in place is refused. See
   [docs/write-acl.md](docs/write-acl.md).

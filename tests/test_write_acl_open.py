@@ -212,6 +212,11 @@ FIELDS = {
         "parent_id": {"type": "many2one", "relation": "product.category"},
     },
     "mail.activity": {"summary": {"type": "char"}},
+    "product.product": {
+        "name": {"type": "char", "store": False, "related": "product_tmpl_id.name"},
+        "categ_id": {"type": "many2one", "relation": "product.category", "store": False, "related": "product_tmpl_id.categ_id"},
+        "product_tmpl_id": {"type": "many2one", "relation": "product.template"},
+    },
 }
 for _fields in FIELDS.values():
     for _meta in _fields.values():
@@ -449,3 +454,14 @@ def test_a_computed_line_field_is_refused():
     values = {"order_line": [[0, 0, {"price_total": 1.0}]]}
     refusal = check_guards(open_acl(), WithLineCompute(), "default", "sale.order", "write", values, [1], None)
     assert refusal is not None and "computed and not stored" in refusal
+
+
+def test_a_create_that_points_at_an_existing_record_checks_related_ends_as_writes():
+    acl = open_acl(deny_write_fields=["product.template:categ_id"])
+    # a new product with a new template may set its category
+    assert live_on("product.product", {"categ_id": 3}, op="create", ids=(), acl=acl) is None
+    # a new variant of an EXISTING template would move that template's category
+    refusal = live_on("product.product", {"product_tmpl_id": 7, "categ_id": 3}, op="create", ids=(), acl=acl)
+    assert refusal is not None and "categ_id" in refusal
+    # other related ends still pass
+    assert live_on("product.product", {"product_tmpl_id": 7, "name": "x"}, op="create", ids=(), acl=acl) is None
