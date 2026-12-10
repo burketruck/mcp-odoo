@@ -19,7 +19,10 @@ All notable changes to this project will be documented in this file.
   caller's client id and record ids. See [docs/write-bridge.md](docs/write-bridge.md).
 - **`write_acl` open rule** (`"*"`): every model and field except a deny list,
   create and write only, never unlink, relational values checked against live
-  field types. See [docs/write-acl.md](docs/write-acl.md).
+  field types. Field patterns may be model-qualified (`model:field`), and
+  `deny_write_fields` denies a field on write only. Open-rule writes run with
+  mail tracking, follower subscription and assignment notices off. See
+  [docs/write-acl.md](docs/write-acl.md).
 
 ### Security
 
